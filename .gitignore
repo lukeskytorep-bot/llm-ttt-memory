@@ -1,0 +1,32 @@
+# Secrets & tokens
+.hf_token
+.env
+.env.*
+
+# Runtime memory state (private session ledgers, journals, adapters)
+state/
+**/state/
+active_variant.txt
+ledger_*.json
+journal_*.md
+lora_memory_now_*.md
+sleep_json_errors.log
+
+# Model weights, caches & backups
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.gguf
+*.bak*
+*.tmp
+models/
+huggingface/
+
+# Python & tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
