@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-RV TTT Gateway (Port 8000) — Produkcja pod AI RV Harness (OpenAI API)
+RV TTT Gateway (Port 8000) — Production server for AI RV Harness (OpenAI-compatible API)
 - Model: Presence-Beyond-Form/gemma-4-31B-rv-core40-itHead-BNB-NF4
-- Pamięć TTT: 1 hybrydowy adapter LoRA (10L language_model MLP r=16, Context Distillation KL+0.50*CE)
-  + dynamiczne skalowanie (CHAT=1.0 / RV=0.65 / BASELINE=0.0) + szybki Destylator w tle + ręczny Sen
-- Sampler: 4_llama_exp100, 3_lin_h185, lin_legacy_h250, B1_fixed_080 + własna stała temperatura [f]
-- Myślenie: enable_thinking domyślnie OFF, przełącznik [t] w locie
+- TTT Memory: 1 hybrid LoRA adapter (10L language_model MLP r=16, Context Distillation KL+0.50*CE)
+  + dynamic scaling (CHAT=1.0 / RV=0.65 / BASELINE=0.0) + fast background Distiller + manual Sleep
+- Sampler: 4_llama_exp100, 3_lin_h185, lin_legacy_h250, B1_fixed_080 + custom fixed temperature [f]
+- Thinking: enable_thinking OFF by default, on-the-fly toggle [t]
 """
 
 import os
@@ -17,7 +17,7 @@ logging.getLogger("transformers").addFilter(_DropCacheDep())
 import copy
 import gc
 
-MAX_INPUT_TOKENS = 65000  # bezpieczny limit wejścia dla 48 GB VRAM (rezerwa do ~80000)
+MAX_INPUT_TOKENS = 65000  # safe input limit for 48 GB VRAM (headroom up to ~80000)
 import re
 import sys
 import json
@@ -36,7 +36,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 # =====================================================================
-# 1. BEZPIECZNIKI ŚRODOWISKOWE RUNPOD / GEESEFS (PRZED IMPORTEM HF!)
+# 1. RUNPOD / GEESEFS ENVIRONMENT SAFEGUARDS (BEFORE HF IMPORT!)
 # =====================================================================
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -51,13 +51,13 @@ HF_TOKEN_FILE = BASE_DIR / ".hf_token"
 
 MODEL_VARIANTS = {
     "itHead": {
-        "label": "Wersja A (itHead — z System Prompt)",
+        "label": "Variant A (itHead — with System Prompt)",
         "local_dir": BASE_DIR / "models" / "gemma4-rv-nf4",
         "hf_repo": "Presence-Beyond-Form/gemma-4-31B-rv-core40-itHead-BNB-NF4",
         "adapter_file": "ttt_hybrid_itHead.pt",
     },
     "head10": {
-        "label": "Wersja B (head10 — lekka / bez System Prompt)",
+        "label": "Variant B (head10 — lightweight / without System Prompt)",
         "local_dir": BASE_DIR / "models" / "gemma4-rv-head10-nf4",
         "hf_repo": "Presence-Beyond-Form/gemma-4-31B-rv-core40-head10-BNB-NF4",
         "adapter_file": "ttt_hybrid_head10.pt",
@@ -97,12 +97,12 @@ def ensure_deps():
     ]
     missing = [pkg for mod, pkg in pkgs if not _has_mod(mod)]
     if missing:
-        print(f"[ENV] Instaluję brakujące pakiety (--no-cache-dir): {', '.join(missing)}", flush=True)
+        print(f"[ENV] Installing missing packages (--no-cache-dir): {', '.join(missing)}", flush=True)
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-U", *missing])
 
 ensure_deps()
 
-# Czyszczenie uszkodzonego cache kernels
+# Clean up corrupted kernels cache
 hub_dir = Path(os.environ["HF_HUB_CACHE"])
 if hub_dir.exists():
     for kd in hub_dir.glob("kernels--*"):
@@ -128,7 +128,7 @@ from transformers.generation.stopping_criteria import StoppingCriteria, Stopping
 from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
 
 # =====================================================================
-# 2. PEŁNY KONTRAKT NoMmapSafeOpen (odporny na SIGBUS na geesefs)
+# 2. FULL NoMmapSafeOpen CONTRACT (SIGBUS-safe on geesefs)
 # =====================================================================
 _ST_DTYPES = {
     "F64": torch.float64, "F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16,
@@ -202,36 +202,36 @@ for _mname, _mod in list(sys.modules.items()):
 
 
 # =====================================================================
-# 3. SAMPLER PYTORCH (3x DYNATEMP + STAŁA 0.80 + WŁASNA STAŁA)
+# 3. PYTORCH SAMPLER (3x DYNATEMP + FIXED 0.80 + CUSTOM FIXED)
 # =====================================================================
 SAMPLER_PRESETS: Dict[str, Dict[str, Any]] = {
     "4_llama_exp100": {
         "key": "1",
-        "label": "4_llama_exp100 (Dynatemp #1: 0.75-1.50 po top_k/top_p, exp=1.00)",
+        "label": "4_llama_exp100 (Dynatemp #1: 0.75-1.50 after top_k/top_p, exp=1.00)",
         "mode": "llama_dynatemp",
         "t_min": 0.75, "t_max": 1.50, "exp": 1.00, "top_k": 200, "top_p": 0.92,
     },
     "3_lin_h185": {
         "key": "2",
-        "label": "3_lin_h185 (Dynatemp #2: 0.75-1.50 przed filtrami, H=0.40-1.85)",
+        "label": "3_lin_h185 (Dynatemp #2: 0.75-1.50 before filters, H=0.40-1.85)",
         "mode": "linear_dynatemp",
         "t_min": 0.75, "t_max": 1.50, "h_low": 0.40, "h_high": 1.85, "top_k": 200, "top_p": 0.92,
     },
     "lin_legacy_h250": {
         "key": "3",
-        "label": "lin_legacy_h250 (Stary PyTorch Dynatemp: 0.75-1.50, H=0.50-2.50)",
+        "label": "lin_legacy_h250 (Legacy PyTorch Dynatemp: 0.75-1.50, H=0.50-2.50)",
         "mode": "linear_dynatemp",
         "t_min": 0.75, "t_max": 1.50, "h_low": 0.50, "h_high": 2.50, "top_k": 200, "top_p": 0.92,
     },
     "B1_fixed_080": {
         "key": "4",
-        "label": "B1_fixed_080 (Stała T=0.80, k=200, p=0.92)",
+        "label": "B1_fixed_080 (Fixed T=0.80, k=200, p=0.92)",
         "mode": "fixed",
         "temp": 0.80, "top_k": 200, "top_p": 0.92,
     },
     "custom_fixed": {
         "key": "f",
-        "label": "Własna stała temperatura (k=200, p=0.92)",
+        "label": "Custom fixed temperature (k=200, p=0.92)",
         "mode": "fixed",
         "temp": 0.90, "top_k": 200, "top_p": 0.92,
     },
@@ -273,11 +273,11 @@ class _CancelStoppingCriteria(StoppingCriteria):
 
 
 class RVServerSamplerProcessor(LogitsProcessor):
-    """Jednolity LogitsProcessor (4_llama_exp100, 3_lin_h185, lin_legacy_h250, B1_fixed_080, custom_fixed)."""
+    """Unified LogitsProcessor (4_llama_exp100, 3_lin_h185, lin_legacy_h250, B1_fixed_080, custom_fixed)."""
 
     def __init__(self, preset_name: str = "B1_fixed_080", custom_temp: Optional[float] = None):
         if preset_name not in SAMPLER_PRESETS:
-            raise ValueError(f"Nieznany preset: {preset_name}")
+            raise ValueError(f"Unknown preset: {preset_name}")
         self.preset_name = preset_name
         self.cfg = dict(SAMPLER_PRESETS[preset_name])
         if preset_name == "custom_fixed" and custom_temp is not None:
@@ -327,7 +327,7 @@ class RVServerSamplerProcessor(LogitsProcessor):
 
 
 # =====================================================================
-# 4. SILNIK HYBRYDOWEJ PAMIĘCI TTT (10L MLP r=16 + CD + SEN + KL)
+# 4. HYBRID TTT MEMORY ENGINE (10L MLP r=16 + CD + SLEEP + KL)
 # =====================================================================
 HYBRID_LAYERS = [18, 21, 24, 27, 30, 33, 36, 39, 41, 43]
 HYBRID_RANK = 16
@@ -340,29 +340,29 @@ P99_KL_LIMIT = 2.50
 ANCHOR_BATCH_SIZE = 6
 
 ANCHOR_TRAIN_TEXTS = [
-    "**Raport techniczny:** Wielowarstwowy układ chłodzenia pracował stabilnie przez dwanaście godzin bez przekraczania dopuszczalnego progu temperatury.",
-    "**1. Obserwacja wstępna:** Na horyzoncie widać wyraźne, ciemno-szare pasmo chmur przesuwające się powoli z północnego zachodu nad dolinę rzeki.",
-    "W języku polskim prawidłowa odmiana rzeczowników i przymiotników w zdaniach podrzędnie złożonych wymaga zachowania spójności rodzaju, liczby oraz przypadka.",
-    "**Wniosek końcowy:** Zamiast mnożyć zbędne założenia, lepiej porównać dwa niezależne pomiary i zapisać różnicę w czytelnej, dwukolumnowej tabeli.",
+    "**Technical report:** The multi-layer cooling system operated steadily for twelve hours without exceeding the allowable temperature threshold.",
+    "**1. Initial observation:** A distinct dark-gray band of clouds is visible on the horizon, drifting slowly from the northwest across the river valley.",
+    "In precise technical prose, subject-verb agreement and clear pronoun references in complex clauses keep reasoning unambiguous and easy to verify.",
+    "**Final conclusion:** Rather than multiplying unnecessary assumptions, it is better to compare two independent measurements and record the difference in a clear two-column table.",
     "Careful calibration requires separating direct sensory observations from premature analytical guesses, while keeping formatting clean and unambiguous.",
-    "**Notatka robocza:** Rano na stacji kolejowej panował spokojny, jednostajny gwar; z głośników wybrzmiewały kolejne komunikaty o przyjazdach pociągów podmiejskich.",
+    "**Working note:** In the morning, a calm, steady hum filled the railway station as announcements for arriving commuter trains echoed from the speakers.",
 ]
 
 CONTROL_SENTENCES = [
     "The morning mist settled quietly over the pine forest before sunrise.",
     "Water boils at one hundred degrees Celsius under standard atmospheric pressure.",
-    "Woda wrze w temperaturze stu stopni Celsjusza przy normalnym ciśnieniu atmosferycznym.",
+    "Cold air tends to sink into low valleys overnight while warmer air remains higher along the ridges.",
     "She opened the wooden window and listened to distant footsteps on the gravel road.",
     "A reliable scientific experiment changes only one variable at a time.",
-    "Rzetelny eksperyment naukowy zmienia tylko jedną zmienną naraz i zapisuje wyniki.",
+    "An honest benchmark records every parameter and keeps the test split strictly separate from training.",
     "Three small boats rested beside the stone pier while the tide slowly receded.",
     "Gravity holds planets in elliptical orbits around their parent stars.",
-    "Pociąg przyjechał na peron drugi punktualnie o siódmej piętnaście rano.",
+    "The commuter train arrived at platform two right on schedule at seven fifteen in the morning.",
     "Clear communication requires listening carefully before offering a conclusion.",
-    "**1. Obserwacja:** Czuć wyraźne, statyczne napięcie oraz półprzepuszczalną strukturę techniczno-naturalną.",
-    "Prosty rysunek ASCII:\n```text\n+-----+\n| OK  |\n+-----+\n```\nBlok został poprawnie zamknięty.",
-    "Wynik JSON: {\"status\": \"ok\", \"values\": [1, 2, 3]} bez zbędnego przecinka.",
-    "Podczas zaawansowanej kalibracji wielowarstwowych układów łatwo o zniekształcenie polskich końcówek fleksyjnych.",
+    "**1. Observation:** There is a distinct static tension and a semi-permeable technical-natural structure.",
+    "Simple ASCII diagram:\n```text\n+-----+\n| OK  |\n+-----+\n```\nThe code block was closed properly.",
+    "JSON result: {\"status\": \"ok\", \"values\": [1, 2, 3]} without a trailing comma.",
+    "During advanced calibration of multi-layer systems, maintaining natural phrasing and clean punctuation prevents subtle drift.",
 ]
 
 STOPWORDS = {
@@ -389,25 +389,25 @@ class GatewayState:
         self.model_variant: str = DEFAULT_VARIANT  # "itHead" | "head10"
         self.switching: bool = False
         self.mode: str = "AUTO"                    # "AUTO" | "RV" | "BASELINE"
-        self.rv_scale: float = 1.00                # domyślnie pełna siła 1.00
+        self.rv_scale: float = 1.00                # full strength 1.00 by default
         self.sampler_preset: str = "4_llama_exp100"
-        self.custom_fixed_temp: float = 0.90       # pod przycisk [f]
-        self.enable_thinking: bool = False         # domyślnie wyłączone!
+        self.custom_fixed_temp: float = 0.90       # hotkey [f]
+        self.enable_thinking: bool = False         # OFF by default
         self.last_kl: float = 0.0
         self.last_p99_kl: float = 0.0
         self.sleeping: bool = False
         self.turn_counter: int = 0
-        self.auto_sleep_enabled: bool = False      # domyślnie WYŁĄCZONY ([a])
-        self.auto_sleep_min_new: int = 10          # próg nowych wpisów
-        self.auto_sleep_idle_sec: int = 300        # 5 min ciszy po sesji
-        self.run_busy_timeout_sec: int = 900       # 15 min awaryjnego zdjęcia stanu BUSY
-        self.run_busy: bool = False                # stan TTT-2 z Harnessa (busy/idle)
+        self.auto_sleep_enabled: bool = False      # OFF by default ([a])
+        self.auto_sleep_min_new: int = 10          # new entries threshold
+        self.auto_sleep_idle_sec: int = 300        # 5 min idle after session
+        self.run_busy_timeout_sec: int = 900       # 15 min failsafe to clear BUSY state
+        self.run_busy: bool = False                # TTT-2 state from Harness (busy/idle)
         self.new_entries_since_sleep: int = 0
         self.last_request_ts: float = time.time()
 
     def sampler_desc(self) -> str:
         if self.sampler_preset == "custom_fixed":
-            return f"custom_fixed (Stała T={self.custom_fixed_temp:.2f}, k=200, p=0.92)"
+            return f"custom_fixed (Fixed T={self.custom_fixed_temp:.2f}, k=200, p=0.92)"
         return SAMPLER_PRESETS[self.sampler_preset]["label"]
 
 
@@ -425,7 +425,7 @@ class RVTTTEngine:
         self._zero_state: Dict[str, torch.Tensor] = {}
         self._anchor_pack = None
 
-        # Jednorazowa, bezpieczna migracja starych plików -> wariant itHead
+        # One-time safe migration of legacy files -> itHead variant
         for old_name, new_name in [
             ("ttt_hybrid.pt", MODEL_VARIANTS["itHead"]["adapter_file"]),
             ("ledger.json", "ledger_itHead.json"),
@@ -434,7 +434,7 @@ class RVTTTEngine:
             src_f, dst_f = STATE_DIR / old_name, STATE_DIR / new_name
             if src_f.exists() and not dst_f.exists():
                 shutil.copyfile(src_f, dst_f)
-                print(f"[MIGRACJA] Skopiowano {src_f.name} -> {dst_f.name}", flush=True)
+                print(f"[MIGRATION] Copied {src_f.name} -> {dst_f.name}", flush=True)
 
         self._bind_variant_paths(self.state.model_variant)
         self._load_model_and_adapter()
@@ -458,20 +458,20 @@ class RVTTTEngine:
 
     def switch_model_variant(self, target_variant: str):
         if target_variant not in MODEL_VARIANTS:
-            print(f"[BŁĄD] Nieznany wariant: {target_variant}", flush=True)
+            print(f"[ERROR] Unknown variant: {target_variant}", flush=True)
             return
         if target_variant == self.state.model_variant:
-            print(f"[INFO] Model {target_variant} jest już załadowany.", flush=True)
+            print(f"[INFO] Model {target_variant} is already loaded.", flush=True)
             return
-        print(f"\n[PRZEŁĄCZANIE] {self.state.model_variant} -> {target_variant} (zapis wag + pełne przeładowanie)...", flush=True)
+        print(f"\n[SWITCH] {self.state.model_variant} -> {target_variant} (saving weights + full reload)...", flush=True)
         self.state.switching = True
         try:
             with self.gpu_lock:
                 try:
                     self.save_state_unlocked()
                 except Exception as e:
-                    print(f"[PRZEŁĄCZANIE] Ostrzeżenie przy zapisie przed zmianą: {e}", flush=True)
-                # Zwolnienie obecnego modelu z VRAM
+                    print(f"[SWITCH] Warning while saving before switch: {e}", flush=True)
+                # Release current model from VRAM
                 for attr in ("model", "tokenizer", "control_inputs", "control_base_logprobs", "_anchor_pack", "_zero_state", "_base_scalings"):
                     if hasattr(self, attr):
                         setattr(self, attr, None)
@@ -493,8 +493,8 @@ class RVTTTEngine:
                 self._load_persisted_state()
                 self.write_memory_snapshot_unlocked()
                 print(
-                    f"[PRZEŁĄCZANIE OK] Aktywny: {target_variant} ({MODEL_VARIANTS[target_variant]['label']}) | "
-                    f"Wagi: {self.adapter_path.name} | Stała nazwa API: {FIXED_API_MODEL_NAME}",
+                    f"[SWITCH OK] Active: {target_variant} ({MODEL_VARIANTS[target_variant]['label']}) | "
+                    f"Weights: {self.adapter_path.name} | Fixed API name: {FIXED_API_MODEL_NAME}",
                     flush=True,
                 )
         finally:
@@ -505,7 +505,7 @@ class RVTTTEngine:
         if not tok and HF_TOKEN_FILE.exists():
             tok = HF_TOKEN_FILE.read_text(encoding="utf-8").strip()
         if not tok:
-            inp = input("Wklej HF_TOKEN (lub Enter jeśli repo publiczne): ").strip()
+            inp = input("Paste HF_TOKEN (or press Enter if repo is public): ").strip()
             if inp:
                 HF_TOKEN_FILE.write_text(inp, encoding="utf-8")
                 os.environ["HF_TOKEN"] = inp
@@ -516,7 +516,7 @@ class RVTTTEngine:
         local_candidate = Path(repo_id)
         if local_candidate.exists() and (local_candidate / 'config.json').exists():
             shards = sorted(local_candidate.glob('*.safetensors'))
-            print(f'[LOCAL MODEL] Ładuję 100% lokalnie bez Hugging Face: {local_candidate} ({len(shards)} shardów)', flush=True)
+            print(f'[LOCAL MODEL] Loading 100% locally without Hugging Face: {local_candidate} ({len(shards)} shards)', flush=True)
             return local_candidate
         cache_dir = os.environ["HF_HUB_CACHE"]
         snap = Path(snapshot_download(repo_id=repo_id, cache_dir=cache_dir, token=token, max_workers=2))
@@ -529,7 +529,7 @@ class RVTTTEngine:
                 except Exception:
                     bad = True
             if bad:
-                print(f"[CACHE NAPRAWA] {f.name} (0 B / uszkodzony) -> pobieram ponownie...", flush=True)
+                print(f"[CACHE REPAIR] {f.name} (0 B / corrupted) -> re-downloading...", flush=True)
                 if f.is_symlink():
                     tgt = f.resolve()
                     if tgt.exists() and "blobs" in str(tgt):
@@ -554,7 +554,7 @@ class RVTTTEngine:
                 except Exception:
                     bad_sh = True
             if bad_sh:
-                print(f"[CACHE NAPRAWA SHARDU] {sh_name} (uszkodzony/0 B) -> pobieram ponownie...", flush=True)
+                print(f"[CACHE SHARD REPAIR] {sh_name} (corrupted/0 B) -> re-downloading...", flush=True)
                 if sp.is_symlink():
                     tgt = sp.resolve()
                     if tgt.exists() and "blobs" in str(tgt):
@@ -568,10 +568,10 @@ class RVTTTEngine:
 
     def _load_model_and_adapter(self):
         token = self._get_hf_token()
-        print(f"[1/4] Weryfikacja modelu [{self.state.model_variant}] {self.model_id}...", flush=True)
+        print(f"[1/4] Verifying model [{self.state.model_variant}] {self.model_id}...", flush=True)
         local_dir = self._verify_and_repair_cache(self.model_id, token)
 
-        print("[2/4] Ładowanie tokenizera i pre-flight chat_template...", flush=True)
+        print("[2/4] Loading tokenizer and running chat_template pre-flight...", flush=True)
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(local_dir, local_files_only=True)
         except Exception:
@@ -582,9 +582,9 @@ class RVTTTEngine:
 
         probe = self.render_prompt([{"role": "user", "content": "ping"}], enable_thinking=False)
         if not probe or len(probe.strip()) < 4:
-            raise RuntimeError("Pre-flight FAILED: pusty chat_template!")
+            raise RuntimeError("Pre-flight FAILED: empty chat_template!")
 
-        print("[3/4] Ładowanie NF4 bez mmap (use_kernels=False, dtype=bfloat16)...", flush=True)
+        print("[3/4] Loading NF4 without mmap (use_kernels=False, dtype=bfloat16)...", flush=True)
         load_kw = dict(device_map={"": 0}, dtype=torch.bfloat16, low_cpu_mem_usage=True, use_kernels=False, local_files_only=True)
         try:
             base = AutoModelForImageTextToText.from_pretrained(local_dir, **load_kw)
@@ -612,7 +612,7 @@ class RVTTTEngine:
         sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(self.model, adapter_name="ttt_hybrid").items()}
         self._zero_state = sd
         n_params = sum(v.numel() for v in sd.values())
-        print(f"[ADAPTER] ttt_hybrid (10L MLP r={HYBRID_RANK}): {n_params:,} parametrów (~{n_params * 2 / 1024**2:.2f} MB bf16)", flush=True)
+        print(f"[ADAPTER] ttt_hybrid (10L MLP r={HYBRID_RANK}): {n_params:,} parameters (~{n_params * 2 / 1024**2:.2f} MB bf16)", flush=True)
 
         self._base_scalings = []
         for m in self.model.modules():
@@ -643,7 +643,7 @@ class RVTTTEngine:
 
     @torch.no_grad()
     def _cache_control_baseline(self):
-        print(f"[4/4] Kalibracja Bramki Dryfu KL ({len(CONTROL_SENTENCES)} zdań kontrolnych PL/EN + format)...", flush=True)
+        print(f"[4/4] Calibrating KL Drift Gate ({len(CONTROL_SENTENCES)} control sentences + formatting checks)...", flush=True)
         self.control_inputs = []
         self.control_base_logprobs = []
         self.model.eval()
@@ -679,39 +679,39 @@ class RVTTTEngine:
         return mean_kl
 
     # -----------------------------------------------------------------
-    # TRWAŁOŚĆ NA DYSKU (BEZPIECZNA DLA GEESEFS)
+    # DISK PERSISTENCE (SAFE FOR GEESEFS)
     # -----------------------------------------------------------------
     def _load_persisted_state(self):
         self.ledger = []
         if self.ledger_path.exists():
             try:
                 self.ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-                print(f"[STATE] Wczytano rejestr pamięci: {len(self.ledger)} wpisów z {self.ledger_path}", flush=True)
+                print(f"[STATE] Loaded memory ledger: {len(self.ledger)} entries from {self.ledger_path}", flush=True)
             except Exception as e:
-                print(f"[STATE] Ostrzeżenie przy wczytywaniu rejestru: {e}", flush=True)
+                print(f"[STATE] Warning while loading ledger: {e}", flush=True)
         if self.adapter_path.exists():
             try:
                 sd = torch.load(self.adapter_path, map_location="cpu", weights_only=True)
                 set_peft_model_state_dict(self.model, sd, adapter_name="ttt_hybrid")
                 kl = self.measure_kl_unlocked()
-                print(f"[STATE] Wczytano wagi adaptera ttt_hybrid ({self.adapter_path.name}, KL={kl:.4f})", flush=True)
+                print(f"[STATE] Loaded ttt_hybrid adapter weights ({self.adapter_path.name}, KL={kl:.4f})", flush=True)
             except Exception as e:
-                print(f"[STATE] Ostrzeżenie przy wczytywaniu adaptera: {e}", flush=True)
+                print(f"[STATE] Warning while loading adapter: {e}", flush=True)
         else:
             active_n = sum(1 for e in self.ledger if e.get("status") == "ACTIVE")
             self.state.last_kl = 0.0
             self.state.last_p99_kl = 0.0
             if active_n > 0:
                 print(
-                    f"[STATE] Brak jeszcze pliku wag {self.adapter_path.name} dla [{self.state.model_variant}] "
-                    f"({self.ledger_path.name} ma {active_n} aktywnych wpisów -> kliknij [s], aby wypalić je pod ten model).",
+                    f"[STATE] No weight file {self.adapter_path.name} yet for [{self.state.model_variant}] "
+                    f"({self.ledger_path.name} has {active_n} active entries -> press [s] to burn them for this model).",
                     flush=True,
                 )
 
     def append_journal(self, title: str, body: str):
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entry = f"## [{ts}] {title}\n{body.strip()}\n\n---\n\n"
-        existing = self.journal_path.read_text(encoding="utf-8") if self.journal_path.exists() else "# Dziennik Pamięci TTT (RV Gateway)\n\n"
+        existing = self.journal_path.read_text(encoding="utf-8") if self.journal_path.exists() else "# TTT Memory Journal (RV Gateway)\n\n"
         safe_copy_save_bytes(self.journal_path, lambda fp: fp.write_text(existing + entry, encoding="utf-8"))
 
     def write_memory_snapshot_unlocked(self):
@@ -719,25 +719,25 @@ class RVTTTEngine:
         active = sorted([e for e in self.ledger if e["status"] == "ACTIVE"], key=lambda x: (-float(x.get("weight", 1.0)), x["id"]))
         archived = [e for e in self.ledger if e["status"] != "ACTIVE"]
         lines = [
-            "# Aktualny stan pamięci w wagach LoRA (`ttt_hybrid`)",
-            f"- **Ostatnia aktualizacja:** {ts}",
-            f"- **Aktywne wpisy w LoRA:** {len(active)} | **Zarchiwizowane / usunięte w Śnie:** {len(archived)} | **Ostatni dryf KL:** `{self.state.last_kl:.4f}`",
+            "# Current Memory State in LoRA Weights (`ttt_hybrid`)",
+            f"- **Last updated:** {ts}",
+            f"- **Active entries in LoRA:** {len(active)} | **Archived / removed in Sleep:** {len(archived)} | **Last KL drift:** `{self.state.last_kl:.4f}`",
             "",
-            "## Aktywne wspomnienia (posortowane od najsilniejszych)",
+            "## Active memories (sorted by weight, strongest first)",
             "",
         ]
         if not active:
-            lines.append("_Pamięć jest obecnie pusta._")
+            lines.append("_Memory is currently empty._")
         for e in active:
-            lines.append(f"### `{e['id']}` — **{e['kind']}** | waga: `{e['weight']}` | powtórzeń: `{e.get('repeats', 1)}` | tura: `{e.get('turn', '-')}`")
-            lines.append(f"- **Pytanie (cue):** {e['q']}")
-            lines.append(f"- **Wiedza w wagach (A):** {e['a']}")
+            lines.append(f"### `{e['id']}` — **{e['kind']}** | weight: `{e['weight']}` | repeats: `{e.get('repeats', 1)}` | turn: `{e.get('turn', '-')}`")
+            lines.append(f"- **Question (cue):** {e['q']}")
+            lines.append(f"- **Knowledge in weights (A):** {e['a']}")
             if e.get("alt_q") and e.get("alt_a"):
-                lines.append(f"- **Drugie ujęcie (parafraza Q):** {e['alt_q']}")
-                lines.append(f"- **Drugie ujęcie (wzorzec A):** {e['alt_a']}")
+                lines.append(f"- **Second phrasing (paraphrase Q):** {e['alt_q']}")
+                lines.append(f"- **Second phrasing (target A):** {e['alt_a']}")
             lines.append("")
         if archived:
-            lines += ["## Historia usuniętych / odwołanych w Cyklu Snu", ""]
+            lines += ["## History of removed / superseded entries in Sleep Cycles", ""]
             for e in archived[-30:]:
                 lines.append(f"- `{e['id']}` **[{e['status']}]** ({e['kind']}): {e['q']} → {e['a']}")
             lines.append("")
@@ -758,11 +758,11 @@ class RVTTTEngine:
             set_peft_model_state_dict(self.model, self._zero_state, adapter_name="ttt_hybrid")
             self.state.last_kl = 0.0
             self.save_state_unlocked()
-            self.append_journal("RESET PAMIĘCI", "Ręczne wyzerowanie rejestru i wag adaptera `ttt_hybrid`.")
-        print("[RESET] Pamięć TTT (rejestr + wagi ttt_hybrid) została wyzerowana.", flush=True)
+            self.append_journal("MEMORY RESET", "Manual reset of ledger and `ttt_hybrid` adapter weights.")
+        print("[RESET] TTT memory (ledger + ttt_hybrid weights) has been wiped.", flush=True)
 
     # -----------------------------------------------------------------
-    # GENERACJA LIVE (NON-STREAM + STREAM SSE) Z SAMPLEREM I SKALĄ
+    # LIVE GENERATION (NON-STREAM + STREAM SSE) WITH SAMPLER & SCALE
     # -----------------------------------------------------------------
     def _build_gen_kwargs(self, max_tokens: int) -> Tuple[Dict[str, Any], RVServerSamplerProcessor]:
         proc = RVServerSamplerProcessor(self.state.sampler_preset, custom_temp=self.state.custom_fixed_temp)
@@ -801,7 +801,7 @@ class RVTTTEngine:
         disable_adapter: bool = False,
         cancel_event: Optional[threading.Event] = None,
     ):
-        """Dzieli wielkie prompty (>8192 tok) z pełną attention_mask/position_ids i przerywaniem po rozłączeniu klienta."""
+        """Splits large prompts (>8192 tok) with full attention_mask/position_ids and cancellation on client disconnect."""
         seq_len = int(input_ids.shape[1])
         if seq_len <= min_chunk_trigger:
             return None
@@ -809,7 +809,7 @@ class RVTTTEngine:
         end_pos = seq_len - 1
         bsz = input_ids.shape[0]
         dev = input_ids.device
-        print(f"\n[CHUNKED PREFILL] Kontekst {seq_len} tok (> {min_chunk_trigger}) — paczki po {chunk_size} tok...", flush=True)
+        print(f"\n[CHUNKED PREFILL] Context {seq_len} tok (> {min_chunk_trigger}) — processing in {chunk_size}-tok chunks...", flush=True)
         for start in range(0, end_pos, chunk_size):
             if cancel_event is not None and cancel_event.is_set():
                 pkv = None
@@ -850,17 +850,17 @@ class RVTTTEngine:
         return pkv
 
     def _check_input_limit_cpu(self, prompt: str) -> Tuple[Optional[Dict[str, torch.Tensor]], int, Optional[str]]:
-        """Liczy tokeny na CPU (0 MB VRAM) przed dotknięciem GPU."""
+        """Counts tokens on CPU (0 MB VRAM) before touching the GPU."""
         enc_cpu = self.tokenizer(prompt, return_tensors="pt")
         in_len = int(enc_cpu["input_ids"].shape[1])
         if in_len > MAX_INPUT_TOKENS:
             del enc_cpu
             msg = (
-                f"[LIMIT KONTEKSTU] Wysłany dokument lub historia rozmowy ma {in_len} tokenów, "
-                f"a bezpieczny limit pamięci karty (VRAM) to {MAX_INPUT_TOKENS} tokenów. "
-                f"Podziel proszę dokument na mniejsze części lub skróć historię czatu i wyślij ponownie — serwer działa dalej normalnie."
+                f"[CONTEXT LIMIT] The submitted document or conversation history has {in_len} tokens, "
+                f"exceeding the safe GPU VRAM limit of {MAX_INPUT_TOKENS} tokens. "
+                f"Please split the document into smaller parts or shorten the chat history and try again — the server continues running normally."
             )
-            print(f"\n[LIMIT KONTEKSTU] Odrzucono na CPU: {in_len} tok > limit {MAX_INPUT_TOKENS} tok (VRAM nietknięty).", flush=True)
+            print(f"\n[CONTEXT LIMIT] Rejected on CPU: {in_len} tok > limit {MAX_INPUT_TOKENS} tok (VRAM untouched).", flush=True)
             return None, in_len, msg
         return enc_cpu, in_len, None
 
@@ -929,10 +929,10 @@ class RVTTTEngine:
                     if not self._is_oom_error(e):
                         raise
                     oom_msg = (
-                        f"[BŁĄD VRAM / OOM] Zabrakło pamięci karty graficznej podczas przetwarzania zapytania ({in_len} tokenów). "
-                        f"Pamięć GPU została automatycznie oczyszczona i serwer działa dalej — wyślij dokument w mniejszej części lub wyczyść historię czatu."
+                        f"[VRAM / OOM ERROR] Ran out of GPU memory while processing the request ({in_len} tokens). "
+                        f"GPU memory was automatically cleared and the server continues running — send the document in smaller parts or clear the chat history."
                     )
-                    print(f"\n[OOM BEZPIECZNIK] Brak pamięci VRAM przy {in_len} tok — czyszczenie GPU, serwer działa dalej.", flush=True)
+                    print(f"\n[OOM SAFEGUARD] Out of VRAM at {in_len} tok — clearing GPU, server continues running.", flush=True)
                 finally:
                     gen_kw.pop("past_key_values", None)
                     enc_cpu = None
@@ -1014,7 +1014,7 @@ class RVTTTEngine:
                 with self.gpu_lock:
                     try:
                         if cancel_event.is_set():
-                            print("[STREAM ANULOWANY] Klient rozłączył się w kolejce do GPU — pominięto.", flush=True)
+                            print("[STREAM CANCELLED] Client disconnected while queued for GPU — skipped.", flush=True)
                             streamer.end()
                             return
                         enc = {k: v.to("cuda") for k, v in enc_holder[0].items()}
@@ -1028,7 +1028,7 @@ class RVTTTEngine:
                                     enc["input_ids"], chunk_size=2048, disable_adapter=True, cancel_event=cancel_event
                                 )
                                 if pkv == "CANCELLED" or cancel_event.is_set():
-                                    print("[STREAM ANULOWANY] Przerwano prefill po rozłączeniu klienta — GPU zwolnione.", flush=True)
+                                    print("[STREAM CANCELLED] Prefill aborted after client disconnect — GPU released.", flush=True)
                                     streamer.end()
                                     return
                                 if pkv is not None:
@@ -1043,7 +1043,7 @@ class RVTTTEngine:
                                     enc["input_ids"], chunk_size=2048, disable_adapter=False, cancel_event=cancel_event
                                 )
                                 if pkv == "CANCELLED" or cancel_event.is_set():
-                                    print("[STREAM ANULOWANY] Przerwano prefill po rozłączeniu klienta — GPU zwolnione.", flush=True)
+                                    print("[STREAM CANCELLED] Prefill aborted after client disconnect — GPU released.", flush=True)
                                     streamer.end()
                                     return
                                 if pkv is not None:
@@ -1052,15 +1052,15 @@ class RVTTTEngine:
                         stats["dt"] = max(1e-4, time.perf_counter() - t0)
                         stats["vram_gb"] = torch.cuda.memory_allocated() / (1024 ** 3)
                         if cancel_event.is_set():
-                            print("[STREAM ANULOWANY] Przerwano generację po rozłączeniu klienta — GPU zwolnione.", flush=True)
+                            print("[STREAM CANCELLED] Generation aborted after client disconnect — GPU released.", flush=True)
                     except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
                         if not self._is_oom_error(e):
                             raise
                         oom_box[0] = (
-                            f"[BŁĄD VRAM / OOM] Zabrakło pamięci karty graficznej podczas przetwarzania zapytania ({in_len} tokenów). "
-                            f"Pamięć GPU została automatycznie oczyszczona i serwer działa dalej — wyślij dokument w mniejszej części lub wyczyść historię czatu."
+                            f"[VRAM / OOM ERROR] Ran out of GPU memory while processing the request ({in_len} tokens). "
+                            f"GPU memory was automatically cleared and the server continues running — send the document in smaller parts or clear the chat history."
                         )
-                        print(f"\n[OOM BEZPIECZNIK STREAM] Brak pamięci VRAM przy {in_len} tok — czyszczenie GPU, serwer działa dalej.", flush=True)
+                        print(f"\n[OOM SAFEGUARD STREAM] Out of VRAM at {in_len} tok — clearing GPU, server continues running.", flush=True)
                         streamer.end()
                     finally:
                         gen_kw.pop("past_key_values", None)
@@ -1120,7 +1120,7 @@ class RVTTTEngine:
                 }
                 yield f"data: {json.dumps(oom_payload, ensure_ascii=False)}\n\n"
             elif err_box[0] is not None:
-                print(f"[BŁĄD STREAM] {err_box[0]}", flush=True)
+                print(f"[STREAM ERROR] {err_box[0]}", flush=True)
 
             end_payload = {
                 "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
@@ -1154,7 +1154,7 @@ class RVTTTEngine:
                 self.learn_queue.put((u_txt, full_reply, activity_tag))
 
     # -----------------------------------------------------------------
-    # SZYBKI DESTYLATOR (1 PRZEBIEG NA PARĘ USER+AI, ~5-7s) + CD BURN
+    # FAST DISTILLER (1 PASS PER USER+AI EXCHANGE, ~5-7s) + CD BURN
     # -----------------------------------------------------------------
     @torch.no_grad()
     def _gen_base_greedy_unlocked(self, prompt_text: str, max_new_tokens: int = 240) -> str:
@@ -1180,14 +1180,14 @@ class RVTTTEngine:
         prompt = (
             "Analyze this conversation exchange (USER + ASSISTANT) for lasting memory value.\n"
             "Classify strictly as:\n"
-            "- 'SMIEC': small talk, chitchat, filler, acknowledgments, raw blind Remote Viewing touches/sensory guesses (TOUCH 1-3, Echo-Dot, AOL impressions), one-off descriptions of a single past RV target after reveal (e.g. 'target 1234 was a bridge'), or repeated boilerplate session-start templates.\n"
-            "- 'WAZNE': lasting factual/technical knowledge, concepts, calibration insights (general lessons about perception/biases that apply to FUTURE sessions), or user preferences.\n"
-            "- 'ZASADA': explicit operational/behavioral rules, protocol updates, or revocations of previous rules.\n"
+            "- 'JUNK': small talk, chitchat, filler, acknowledgments, raw blind Remote Viewing touches/sensory guesses (TOUCH 1-3, Echo-Dot, AOL impressions), one-off descriptions of a single past RV target after reveal (e.g. 'target 1234 was a bridge'), or repeated boilerplate session-start templates.\n"
+            "- 'IMPORTANT': lasting factual/technical knowledge, concepts, calibration insights (general lessons about perception/biases that apply to FUTURE sessions), or user preferences.\n"
+            "- 'RULE': explicit operational/behavioral rules, protocol updates, or revocations of previous rules.\n"
             "STRICT RULES:\n"
-            "1. If 'SMIEC' or uncertain, return {\"importance\": \"SMIEC\", \"kind\": \"NONE\", \"pairs\": []}. Prefer rejecting noise over saving junk.\n"
+            "1. If 'JUNK' or uncertain, return {\"importance\": \"JUNK\", \"kind\": \"NONE\", \"pairs\": []}. Prefer rejecting noise over saving junk.\n"
             "2. PAYLOAD-IN-ANSWER: Put ALL concrete specifics (names, numbers, parameters, rules, lessons) explicitly inside 'a'. Keep 'q' as a general topic cue.\n"
             "3. Extract 1 to 2 concise Question -> Answer pairs. For 'BEHAVIOR', make 'a' a complete natural demonstration with ZERO bracketed placeholders like '[Proposal 1]'.\n"
-            "Return ONLY valid JSON: {\"importance\": \"SMIEC|WAZNE|ZASADA\", \"kind\": \"NONE|FACT|BEHAVIOR\", \"pairs\": [{\"q\": \"...\", \"a\": \"...\"}]}\n\n"
+            "Return ONLY valid JSON: {\"importance\": \"JUNK|IMPORTANT|RULE\", \"kind\": \"NONE|FACT|BEHAVIOR\", \"pairs\": [{\"q\": \"...\", \"a\": \"...\"}]}\n\n"
             f"USER:\n{user_txt[:1000]}\n\nASSISTANT:\n{asst_txt[:1000]}"
         )
         raw = self._gen_base_greedy_unlocked(prompt, max_new_tokens=260)
@@ -1198,8 +1198,8 @@ class RVTTTEngine:
             data = json.loads(m.group(0))
         except Exception:
             return []
-        imp = str(data.get("importance", "SMIEC")).upper().strip()
-        if imp == "SMIEC":
+        imp = str(data.get("importance", "JUNK")).upper().strip()
+        if imp in ("JUNK", "SMIEC"):
             return []
         kind = str(data.get("kind", "FACT")).upper().strip()
         src = f"USER: {user_txt[:700]}\nASSISTANT: {asst_txt[:700]}"
@@ -1318,7 +1318,7 @@ class RVTTTEngine:
                 if len(cleaned) >= 4:
                     return cleaned
             except Exception as e:
-                print(f"[ANCHORS] Ostrzeżenie przy wczytywaniu {anchors_file.name}: {e} (używam fallbacku)", flush=True)
+                print(f"[ANCHORS] Warning while loading {anchors_file.name}: {e} (using fallback)", flush=True)
         return list(ANCHOR_TRAIN_TEXTS)
 
     @torch.no_grad()
@@ -1341,7 +1341,7 @@ class RVTTTEngine:
                     "b_log_p": (top_v - lse).cpu(),
                 })
         self._anchor_pack = pack
-        print(f"[ANCHORS] Skalibrowano pulę {len(pack)} kotwic KL (losowanie {ANCHOR_BATCH_SIZE}/krok).", flush=True)
+        print(f"[ANCHORS] Calibrated pool of {len(pack)} KL anchors (sampling {ANCHOR_BATCH_SIZE}/step).", flush=True)
         torch.cuda.empty_cache()
         return pack
 
@@ -1453,7 +1453,7 @@ class RVTTTEngine:
                 "retried": False, "rolled_back": False, "sec": 0.0,
             }
 
-        # Próba 1 (standardowa)
+        # Attempt 1 (standard)
         loss_first, loss_last, steps_done = self._run_cd_attempt_unlocked(
             pack, anchor_pack, max_steps=max_steps, lr=lr,
             eff_anchor_w=eff_anchor_w, target_avg_ce=target_avg_ce,
@@ -1461,7 +1461,7 @@ class RVTTTEngine:
         kl, p99_kl, max_kl = self.measure_kl_stats_unlocked()
         failed_gate = (kl > KL_LIMIT) or (p99_kl > P99_KL_LIMIT)
 
-        # Próba 2 (automatyczna samonaprawa z niższym LR i mocniejszą kotwicą)
+        # Attempt 2 (automatic recovery with lower LR and stronger anchor)
         retried = False
         if failed_gate:
             retried = True
@@ -1469,8 +1469,8 @@ class RVTTTEngine:
             retry_aw = min(0.50, max(0.20, eff_anchor_w * 1.40))
             retry_ce = target_avg_ce + 0.08
             print(
-                f"[BRAMKA KL] Przekroczono próg (MeanKL={kl:.4f}/{KL_LIMIT}, P99={p99_kl:.3f}/{P99_KL_LIMIT}) "
-                f"-> automatyczna próba naprawcza (lr={retry_lr:.1e}, anchor_w={retry_aw:.2f})...",
+                f"[KL GATE] Threshold exceeded (MeanKL={kl:.4f}/{KL_LIMIT}, P99={p99_kl:.3f}/{P99_KL_LIMIT}) "
+                f"-> automatic recovery attempt (lr={retry_lr:.1e}, anchor_w={retry_aw:.2f})...",
                 flush=True,
             )
             set_peft_model_state_dict(self.model, start_state, adapter_name="ttt_hybrid")
@@ -1481,11 +1481,11 @@ class RVTTTEngine:
             kl, p99_kl, max_kl = self.measure_kl_stats_unlocked()
             failed_gate = (kl > KL_LIMIT) or (p99_kl > P99_KL_LIMIT)
 
-        # Ostateczny rollback tylko jeśli próba naprawcza również nie przeszła bramki
+        # Final rollback only if recovery attempt also failed the gate
         rb = failed_gate
         if rb:
             print(
-                f"[BRAMKA KL] Próba naprawcza nadal ponad progiem (MeanKL={kl:.4f}, P99={p99_kl:.3f}) -> rollback do bezpiecznej kopii.",
+                f"[KL GATE] Recovery attempt still above threshold (MeanKL={kl:.4f}, P99={p99_kl:.3f}) -> rolling back to safe backup.",
                 flush=True,
             )
             set_peft_model_state_dict(self.model, backup, adapter_name="ttt_hybrid")
@@ -1508,7 +1508,7 @@ class RVTTTEngine:
         if (now - last_io) >= self.state.run_busy_timeout_sec:
             self.state.run_busy = False
             print(
-                f"\n[TTT-2] {self.state.run_busy_timeout_sec // 60} min ciszy — zdjęto awaryjnie stan BUSY (timeout).",
+                f"\n[TTT-2] {self.state.run_busy_timeout_sec // 60} min idle — cleared BUSY state automatically (timeout).",
                 flush=True,
             )
             return False
@@ -1518,16 +1518,16 @@ class RVTTTEngine:
         self.state.last_request_ts = time.time()
         if run_busy and not self.state.run_busy:
             self.state.run_busy = True
-            print("\n[TTT-2] Stan BUSY (automat Harnessa) — kolejka TTT czeka na sygnał IDLE.", flush=True)
+            print("\n[TTT-2] BUSY state (Harness auto-run) — TTT queue waiting for IDLE signal.", flush=True)
         elif (not run_busy) and self.state.run_busy:
             self.state.run_busy = False
-            print("\n[TTT-2] Stan IDLE (zapytanie ręczne) — kolejka TTT odblokowana.", flush=True)
+            print("\n[TTT-2] IDLE state (manual request) — TTT queue unblocked.", flush=True)
 
     def set_run_idle(self, reason: str = "POST /v1/rv/idle"):
         was_busy = self.state.run_busy
         self.state.run_busy = False
         if was_busy:
-            print(f"\n[TTT-2] Otrzymano sygnał IDLE ({reason}) — kolejka TTT ({self.learn_queue.qsize()}) odblokowana.", flush=True)
+            print(f"\n[TTT-2] Received IDLE signal ({reason}) — TTT queue ({self.learn_queue.qsize()}) unblocked.", flush=True)
 
     def _wait_for_quiet_gpu(self):
         while True:
@@ -1547,7 +1547,7 @@ class RVTTTEngine:
             batch_items = [first]
             try:
                 self._wait_for_quiet_gpu()
-                # Zbierz wszystkie tury czekające po zakończeniu automatu w jedną paczkę
+                # Gather all queued turns after the automated run finishes into a single batch
                 while True:
                     try:
                         nxt = self.learn_queue.get_nowait()
@@ -1579,9 +1579,9 @@ class RVTTTEngine:
                     dt_d = round(time.time() - t0, 2)
                     total_dt_d += dt_d
                     if not pairs:
-                        print(f"[TTT TŁO] Destylator ({dt_d}s): SMIEC — pominięto.", flush=True)
+                        print(f"[TTT BG] Distiller ({dt_d}s): JUNK — skipped.", flush=True)
                         u_snip = u_txt.replace("\n", " ")[:120]
-                        self.append_journal(f"{tag_prefix}ODRZUCONO (SMIEC)", f"- **Czas Destylatora:** `{dt_d}s`\n- **Fragment użytkownika:** `{u_snip}`")
+                        self.append_journal(f"{tag_prefix}REJECTED (JUNK)", f"- **Distiller time:** `{dt_d}s`\n- **User snippet:** `{u_snip}`")
                         continue
                     added = self._add_with_repetition_boost(pairs)
                     all_added.extend(added)
@@ -1594,20 +1594,20 @@ class RVTTTEngine:
                 with self.gpu_lock:
                     res = self._burn_cd_unlocked(all_added, max_steps=4, lr=ONLINE_LR, reset_before=False)
                 print(
-                    f"[TTT TŁO] Destylator={round(total_dt_d, 2)}s | Zapisano {len(all_added)} wpis(ów) w {res['sec']}s "
+                    f"[TTT BG] Distiller={round(total_dt_d, 2)}s | Burned {len(all_added)} entry(ies) in {res['sec']}s "
                     f"(loss {res['loss']}, KL={res['kl']}, P99={res.get('p99_kl', 0)}, retry={res.get('retried', False)}, rollback={res['rolled_back']})",
                     flush=True,
                 )
                 j_lines = [
-                    f"- **Destylator:** `{round(total_dt_d, 2)}s` | **Zapis CD:** `{res['sec']}s` | **Loss:** `{res['loss']}` | **KL:** `{res['kl']}` | **Rollback:** `{res['rolled_back']}`",
+                    f"- **Distiller:** `{round(total_dt_d, 2)}s` | **CD Burn:** `{res['sec']}s` | **Loss:** `{res['loss']}` | **KL:** `{res['kl']}` | **Rollback:** `{res['rolled_back']}`",
                 ]
                 for e in all_added:
                     j_lines.append(f"- **`{e['id']}` [{e['kind']}, w={e['weight']}, rep={e['repeats']}]**")
                     j_lines.append(f"  - **Q:** {e['q']}")
                     j_lines.append(f"  - **A:** {e['a']}")
-                self.append_journal(f"{last_tag_prefix}ZAPISANO W PAMIĘCI ({len(all_added)} wpis/y)", "\n".join(j_lines))
+                self.append_journal(f"{last_tag_prefix}SAVED TO MEMORY ({len(all_added)} entry/ies)", "\n".join(j_lines))
             except Exception as e:
-                print(f"[TTT TŁO BŁĄD] {e}", flush=True)
+                print(f"[TTT BG ERROR] {e}", flush=True)
             finally:
                 self.is_learning = False
 
@@ -1640,15 +1640,15 @@ class RVTTTEngine:
                 if idle < self.state.auto_sleep_idle_sec:
                     continue
                 print(
-                    f"\n[AUTO-SEN] Warunki spełnione (nowych={self.state.new_entries_since_sleep}, cisza={int(idle)}s) — start w tle...",
+                    f"\n[AUTO-SLEEP] Conditions met (new={self.state.new_entries_since_sleep}, idle={int(idle)}s) — starting in background...",
                     flush=True,
                 )
                 self.run_sleep_cycle(is_auto=True)
             except Exception as e:
-                print(f"[AUTO-SEN BŁĄD] {e}", flush=True)
+                print(f"[AUTO-SLEEP ERROR] {e}", flush=True)
 
     # -----------------------------------------------------------------
-    # BEZPIECZNIK JSON Z PRECYZYJNĄ NAPRAWĄ + 4-ETAPOWA KONSOLIDACJA
+    # JSON SAFEGUARD WITH PRECISION REPAIR + 4-STAGE CONSOLIDATION
     # -----------------------------------------------------------------
     _SLEEP_ARCHIVE_WARN = 70
     _SLEEP_ARCHIVE_HIGH = 85
@@ -1671,20 +1671,20 @@ class RVTTTEngine:
         if n_tok <= self._ENTRY_SOFT_TOK:
             return True, "", ""
         if attempt_no >= 2 and n_tok <= self._ENTRY_RETRY_TOK:
-            print(f"  [LIMIT DŁUGOŚCI - {label}] Zaakceptowano po skróceniu: {n_tok} tok (miękki limit {self._ENTRY_RETRY_TOK}).", flush=True)
+            print(f"  [LENGTH LIMIT - {label}] Accepted after shortening: {n_tok} tok (soft limit {self._ENTRY_RETRY_TOK}).", flush=True)
             return True, "", ""
         if attempt_no >= 3 and n_tok <= self._ENTRY_HARD_TOK:
-            print(f"  [LIMIT DŁUGOŚCI OSTRZEŻENIE - {label}] {n_tok} tok (>{self._ENTRY_RETRY_TOK}, ale <{self._ENTRY_HARD_TOK}) — zaakceptowano w ostatniej próbie.", flush=True)
+            print(f"  [LENGTH LIMIT WARNING - {label}] {n_tok} tok (>{self._ENTRY_RETRY_TOK}, but <{self._ENTRY_HARD_TOK}) — accepted on final attempt.", flush=True)
             return True, "", ""
         over_tok = n_tok - self._ENTRY_SOFT_TOK
         over_pct = max(5, int(round(over_tok * 100.0 / max(1, n_tok))))
         err_msg = (
-            f"Wpis (pytanie + odpowiedź) jest za długi: ma obecnie {n_tok} tokenów (~{n_words} słów), "
-            f"a docelowy limit to {self._ENTRY_SOFT_TOK} tokenów (~185 słów) — przekroczenie o {over_tok} tokenów (~{over_pct}%)."
+            f"The entry (question + answer) is too long: currently {n_tok} tokens (~{n_words} words), "
+            f"whereas the target limit is {self._ENTRY_SOFT_TOK} tokens (~185 words) — over by {over_tok} tokens (~{over_pct}%)."
         )
         fix_hint = (
-            f"Skróć tekst o ok. {over_pct}% (celuj w max ~185 słów / {self._ENTRY_SOFT_TOK} tokenów, "
-            f"absolutny max {self._ENTRY_RETRY_TOK} tokenów). Usuń powtórzenia i ozdobniki, ale zachowaj wszystkie konkretne fakty i nazwy własne."
+            f"Shorten the text by approx. {over_pct}% (aim for max ~185 words / {self._ENTRY_SOFT_TOK} tokens, "
+            f"absolute max {self._ENTRY_RETRY_TOK} tokens). Remove repetition and fluff, but keep all concrete facts and proper nouns."
         )
         return False, err_msg, fix_hint
 
@@ -1721,52 +1721,52 @@ class RVTTTEngine:
             m = re.search(r"\{.*\}", raw, flags=re.S)
             if not m:
                 if "{" in raw and "}" not in raw:
-                    err_msg = f"Odpowiedź JSON została ucięta przy limicie {max_new_tokens} tokenów przed domknięciem klamry '}}' (za długi tekst)."
-                    fix_hint = "Napisz znacznie zwięźlej (celuj w ~180 słów dla całej treści), aby cały obiekt JSON zmieścił się w limicie i domknął klamrą '}'."
+                    err_msg = f"JSON output was truncated at the {max_new_tokens}-token limit before closing '}}' (text too long)."
+                    fix_hint = "Write much more concisely (aim for ~180 words total) so the entire JSON object fits within the limit and closes with '}'."
                 else:
-                    err_msg = "W odpowiedzi brakuje poprawnego obiektu JSON otoczonego klamrami { ... }."
-                    fix_hint = "Zwróć WYŁĄCZNIE sam obiekt JSON zaczynający się od '{' i kończący na '}', bez komentarzy i markdownu."
+                    err_msg = "Response is missing a valid JSON object enclosed in { ... }."
+                    fix_hint = "Return ONLY the raw JSON object starting with '{' and ending with '}', with no comments or markdown."
             else:
                 chunk = m.group(0)
                 try:
                     data = json.loads(chunk)
                     if not isinstance(data, dict):
-                        err_msg = f"Oczekiwano obiektu JSON (dict), a otrzymano {type(data).__name__}."
-                        fix_hint = "Zwróć pojedynczy obiekt JSON w klamrach { ... }."
+                        err_msg = f"Expected a JSON object (dict), got {type(data).__name__}."
+                        fix_hint = "Return a single JSON object inside { ... }."
                     else:
                         ok, v_err, v_fix = validator_fn(data)
                         if ok:
                             if attempt > 1:
-                                print(f"  [NAPRAWA OK - {label}] Poprawiono w próbie {attempt}.", flush=True)
+                                print(f"  [REPAIR OK - {label}] Fixed on attempt {attempt}.", flush=True)
                             return data, None, False
                         err_msg, fix_hint = v_err, v_fix
                 except json.JSONDecodeError as e:
                     lines = chunk.splitlines()
                     bad_line = lines[e.lineno - 1] if 1 <= e.lineno <= len(lines) else ""
-                    err_msg = f"Błąd składni JSON: {e.msg} w linii {e.lineno}, kolumnie {e.colno} (fragment: {bad_line!r})."
+                    err_msg = f"JSON syntax error: {e.msg} at line {e.lineno}, column {e.colno} (snippet: {bad_line!r})."
                     fix_hint = (
-                        "Sprawdź brakujące przecinki między polami, domknięcie cudzysłowów \"...\" "
-                        "oraz czy wewnątrz tekstu nie ma nieuciekniętych cudzysłowów (użyj ' lub \\\" w środku). "
-                        "Zwróć cały, poprawiony obiekt JSON od nowa."
+                        "Check for missing commas between fields, unclosed quotes \"...\", "
+                        "and unescaped quotes inside strings (use ' or \\\" inside). "
+                        "Return the entire corrected JSON object from scratch."
                     )
 
             last_err = err_msg
-            print(f"  [BEZPIECZNIK - {label}] Próba {attempt} nieudana: {err_msg}", flush=True)
+            print(f"  [SAFEGUARD - {label}] Attempt {attempt} failed: {err_msg}", flush=True)
             try:
                 err_log = STATE_DIR / "sleep_json_errors.log"
                 with err_log.open("a", encoding="utf-8") as f:
-                    f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} | {label} | próba {attempt} ===\n")
-                    f.write(f"BŁĄD: {err_msg}\nSUROWA ODPOWIEDŹ ({len(raw)} zn.):\n{raw}\n")
+                    f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} | {label} | attempt {attempt} ===\n")
+                    f.write(f"ERROR: {err_msg}\nRAW RESPONSE ({len(raw)} chars):\n{raw}\n")
             except Exception:
                 pass
             if attempt <= max_retries:
                 prompt = (
                     f"{base_prompt}\n\n"
-                    f"=== POPRZEDNIA ODPOWIEDŹ ZAWIERAŁA BŁĄD ===\n"
+                    f"=== PREVIOUS RESPONSE CONTAINED AN ERROR ===\n"
                     f"{raw[:1800]}\n\n"
-                    f"DOKŁADNY BŁĄD: {err_msg}\n"
-                    f"JAK NAPRAWIĆ: {fix_hint}\n"
-                    f"Wygeneruj teraz WYŁĄCZNIE poprawiony, poprawny JSON:"
+                    f"EXACT ERROR: {err_msg}\n"
+                    f"HOW TO FIX: {fix_hint}\n"
+                    f"Now output ONLY the corrected, valid JSON:"
                 )
         return None, last_err, False
 
@@ -1778,16 +1778,16 @@ class RVTTTEngine:
             if len(items) < 2:
                 continue
             block = "\n\n".join(
-                f"WPIS {it['id']} ({it.get('kind', 'FACT')}, tura {it.get('turn', '-')}):\nQ: {it['q']}\nA: {it['a']}"
+                f"ENTRY {it['id']} ({it.get('kind', 'FACT')}, turn {it.get('turn', '-')}):\nQ: {it['q']}\nA: {it['a']}"
                 for it in items
             )
             prompt = (
-                f"ETAP 2B SNU — SCALENIE GRUPY {gi}/{len(groups)}.\n"
-                "Połącz poniższe powtarzające się wpisy w JEDEN kompletny, czysty wpis (zachowaj wszystkie ważne szczegóły z nowszych doprecyzowań).\n"
-                "ZASADY:\n"
-                "1. 'q' i 'a': główne pytanie i pełna, konkretna odpowiedź (wszystkie detale i nazwy własne w 'a').\n"
-                "2. Zachowaj oryginalny język wpisów (polski lub angielski).\n"
-                "Zwróć WYŁĄCZNIE poprawny JSON: {\"kind\": \"FACT|BEHAVIOR\", \"q\": \"...\", \"a\": \"...\"}\n\n"
+                f"SLEEP STAGE 2B — MERGE GROUP {gi}/{len(groups)}.\n"
+                "Combine the following overlapping entries into ONE complete, clean entry (preserve all important details from newer clarifications).\n"
+                "RULES:\n"
+                "1. 'q' and 'a': main question and complete, concrete answer (put all details and proper nouns inside 'a').\n"
+                "2. Preserve the original language of the entries.\n"
+                "Return ONLY valid JSON: {\"kind\": \"FACT|BEHAVIOR\", \"q\": \"...\", \"a\": \"...\"}\n\n"
                 + block
             )
 
@@ -1797,16 +1797,16 @@ class RVTTTEngine:
                 tries_2b[0] += 1
                 for k in ("q", "a"):
                     if len(str(d.get(k) or "").strip()) < 8:
-                        return False, f"Pole '{k}' jest puste lub za krótkie (<8 znaków).", f"Wypełnij '{k}' pełnym zdaniem."
-                return self._check_entry_length(d["q"], d["a"], tries_2b[0], f"Etap 2B: {m_ids}")
+                        return False, f"Field '{k}' is empty or too short (<8 chars).", f"Fill '{k}' with a complete sentence."
+                return self._check_entry_length(d["q"], d["a"], tries_2b[0], f"Stage 2B: {m_ids}")
 
             data, err, aborted = self._call_json_with_repair(
-                prompt, _val, max_new_tokens=560, label=f"Etap 2B: {m_ids}", is_auto=is_auto
+                prompt, _val, max_new_tokens=560, label=f"Stage 2B: {m_ids}", is_auto=is_auto
             )
             if aborted:
                 return merged_ids, created_ids, True
             if not data:
-                print(f"  [ETAP 2B BŁĄD] Grupa {m_ids} pominięta: {err}", flush=True)
+                print(f"  [STAGE 2B ERROR] Group {m_ids} skipped: {err}", flush=True)
                 continue
 
             kind = str(data.get("kind") or items[0].get("kind") or "FACT").upper().strip()
@@ -1833,16 +1833,16 @@ class RVTTTEngine:
                 "source_text": src_joined,
                 "weight": new_w,
                 "repeats": tot_rep,
-                "importance": "WAZNE",
+                "importance": "IMPORTANT",
                 "kind": kind,
                 "merged_from": [it["id"] for it in items],
             })
             created_ids.append(new_id)
-            print(f"  [ETAP 2B OK] Scalono {[it['id'] for it in items]} -> {new_id} (w={new_w})", flush=True)
+            print(f"  [STAGE 2B OK] Merged {[it['id'] for it in items]} -> {new_id} (w={new_w})", flush=True)
         return merged_ids, created_ids, False
 
     # -----------------------------------------------------------------
-    # ETAP 5: WYPALANIE MINI-BATCH W PROFILU W4_MB08_Fast
+    # STAGE 5: MINI-BATCH BURNING IN W4_MB08_Fast PROFILE
     # -----------------------------------------------------------------
     def _run_minibatch_attempt_unlocked(
         self,
@@ -1940,7 +1940,7 @@ class RVTTTEngine:
             loss_last = ep_loss
             if ep == 1 or ep % 4 == 0 or (ep_avg_ce < target_avg_ce and ep_max_ce < target_max_ce):
                 print(
-                    f"  [SEN MB Ep {ep:02d}/{max_epochs} | kroki={steps_done}] avg_ce={ep_avg_ce:.3f} | max_ce={ep_max_ce:.3f}",
+                    f"  [SLEEP MB Ep {ep:02d}/{max_epochs} | steps={steps_done}] avg_ce={ep_avg_ce:.3f} | max_ce={ep_max_ce:.3f}",
                     flush=True,
                 )
             if ep_avg_ce < target_avg_ce and ep_max_ce < target_max_ce:
@@ -1987,8 +1987,8 @@ class RVTTTEngine:
             bs, max_ep = 12, 10
 
         print(
-            f"[ETAP 5] Wypalanie W4_MB08_Fast: {len(items)} wpisów ({n_ex} przykładów), batch={bs}, max_ep={max_ep}, "
-            f"lr=2.5e-4->0.8e-4, CE=0.40, kotwice={len(anchor_pack)} (w=0.40)...",
+            f"[STAGE 5] Burning W4_MB08_Fast: {len(items)} entries ({n_ex} examples), batch={bs}, max_ep={max_ep}, "
+            f"lr=2.5e-4->0.8e-4, CE=0.40, anchors={len(anchor_pack)} (w=0.40)...",
             flush=True,
         )
 
@@ -2004,8 +2004,8 @@ class RVTTTEngine:
         if failed_gate:
             retried = True
             print(
-                f"[BRAMKA KL] Przekroczono próg (MeanKL={kl:.4f}/{KL_LIMIT}, P99={p99_kl:.3f}/{P99_KL_LIMIT}) "
-                f"-> automatyczna próba naprawcza (lr=1.9e-4->0.6e-4, anchor_w=0.45)...",
+                f"[KL GATE] Threshold exceeded (MeanKL={kl:.4f}/{KL_LIMIT}, P99={p99_kl:.3f}/{P99_KL_LIMIT}) "
+                f"-> automatic recovery attempt (lr=1.9e-4->0.6e-4, anchor_w=0.45)...",
                 flush=True,
             )
             set_peft_model_state_dict(self.model, self._zero_state, adapter_name="ttt_hybrid")
@@ -2020,7 +2020,7 @@ class RVTTTEngine:
         rb = failed_gate
         if rb:
             print(
-                f"[BRAMKA KL] Próba naprawcza nadal ponad progiem (MeanKL={kl:.4f}, P99={p99_kl:.3f}) -> rollback.",
+                f"[KL GATE] Recovery attempt still above threshold (MeanKL={kl:.4f}, P99={p99_kl:.3f}) -> rollback.",
                 flush=True,
             )
             set_peft_model_state_dict(self.model, backup, adapter_name="ttt_hybrid")
@@ -2037,70 +2037,70 @@ class RVTTTEngine:
     def run_sleep_cycle(self, is_auto: bool = False):
         active_start = [e for e in self.ledger if e["status"] == "ACTIVE"]
         if len(active_start) < 1:
-            print("[SEN] Brak aktywnych wpisów do konsolidacji.", flush=True)
+            print("[SLEEP] No active entries to consolidate.", flush=True)
             return
 
         if not is_auto:
             self.state.sleeping = True
 
-        tag = "AUTO-SEN" if is_auto else "SEN"
-        print(f"\n[{tag}] Start 4-etapowej konsolidacji ({len(active_start)} aktywnych wpisów)...", flush=True)
+        tag = "AUTO-SLEEP" if is_auto else "SLEEP"
+        print(f"\n[{tag}] Starting 4-stage consolidation ({len(active_start)} active entries)...", flush=True)
         t0 = time.time()
         work_ledger = copy.deepcopy(self.ledger)
         sup_s, ev_s, arch_s, merged_ids, created_merges = set(), set(), set(), [], []
         para_ok = 0
 
         try:
-            # --- ETAP 1: Higiena, sprzeczności i miękka archiwizacja (70/85/100) ---
+            # --- STAGE 1: Hygiene, contradictions, and soft archiving (70/85/100) ---
             active1 = [e for e in work_ledger if e["status"] == "ACTIVE"]
             valid1 = {e["id"] for e in active1}
             n_act1 = len(active1)
             use_archive = n_act1 >= self._SLEEP_ARCHIVE_WARN
             if n_act1 >= self._SLEEP_ARCHIVE_HIGH:
                 cap_note1 = (
-                    f"\nPOJEMNOŚĆ PAMIĘCI: masz obecnie {n_act1}/{self._SLEEP_TARGET_CAP} aktywnych wpisów "
-                    f"({int(n_act1 * 100 / self._SLEEP_TARGET_CAP)}%). Aby utrzymać ostrość pamięci LoRA, przejrzyj najstarsze "
-                    f"i najsłabsze wpisy (w=1.0, rep=1) i przenieś nieaktualne lub mało istotne do 'archive' "
-                    f"(zostaną zachowane w pliku jako archiwum tekstowe, nie przepadną).\n"
+                    f"\nMEMORY CAPACITY: you currently have {n_act1}/{self._SLEEP_TARGET_CAP} active entries "
+                    f"({int(n_act1 * 100 / self._SLEEP_TARGET_CAP)}%). To keep LoRA memory sharp, review the oldest "
+                    f"and weakest entries (w=1.0, rep=1) and move outdated or low-value ones to 'archive' "
+                    f"(they are preserved on disk as a text archive and will not be lost).\n"
                 )
             elif use_archive:
                 cap_note1 = (
-                    f"\nPOJEMNOŚĆ PAMIĘCI: masz obecnie {n_act1}/{self._SLEEP_TARGET_CAP} aktywnych wpisów. "
-                    f"Możesz opcjonalnie przenieść do 'archive' najstarsze, nieaktualne wpisy (np. w=1.0, rep=1), "
-                    f"które nie muszą już obciążać aktywnych wag (zostaną w pliku jako archiwum).\n"
+                    f"\nMEMORY CAPACITY: you currently have {n_act1}/{self._SLEEP_TARGET_CAP} active entries. "
+                    f"You may optionally move the oldest outdated entries (e.g. w=1.0, rep=1) to 'archive' "
+                    f"so they no longer burden active weights (they remain preserved in the file archive).\n"
                 )
             else:
                 cap_note1 = ""
 
             arch_rule = (
-                "3. 'archive': ID starszych, nieaktualnych lub jednorazowych wpisów do przeniesienia do archiwum tekstowego (poza wagami LoRA).\n"
+                "3. 'archive': IDs of older, outdated, or one-off entries to move to the text archive (outside LoRA weights).\n"
                 if use_archive else ""
             )
             arch_schema = ', "archive": []' if use_archive else ""
             p1 = (
-                "ETAP 1 SNU — HIGIENA I SPRZECZNOŚCI.\n"
-                "Przejrzyj chronologiczną listę wpisów pamięci i wskaż WYŁĄCZNIE:\n"
-                "1. 'superseded': ID starszych wpisów odwołanych, zastąpionych lub niepełnych względem NOWSZEJ wersji.\n"
-                "2. 'evict': ID wpisów będących czystym śmieciem (pogawędki, jednorazowe zgadywanki bez wniosku).\n"
+                "SLEEP STAGE 1 — HYGIENE AND CONTRADICTIONS.\n"
+                "Review the chronological list of memory entries and identify ONLY:\n"
+                "1. 'superseded': IDs of older entries revoked, replaced, or incomplete compared to a NEWER version.\n"
+                "2. 'evict': IDs of entries that are pure junk (small talk, one-off guesses without lasting value).\n"
                 f"{arch_rule}"
-                "NIE usuwaj tutaj duplikatów do scalenia (tym zajmie się Etap 2).\n"
+                "Do NOT remove duplicates to be merged here (Stage 2 handles merging).\n"
                 f"{cap_note1}"
-                f"Zwróć WYŁĄCZNIE krótki JSON: {{\"superseded\": [], \"evict\": []{arch_schema}}}\n\n"
+                f"Return ONLY concise JSON: {{\"superseded\": [], \"evict\": []{arch_schema}}}\n\n"
                 + self._format_ledger_compact(active1)
             )
 
             def _v1(d):
                 if "superseded" not in d or "evict" not in d:
-                    return False, "Brak kluczy 'superseded' lub 'evict'.", "Dodaj oba klucze jako listy stringów."
+                    return False, "Missing 'superseded' or 'evict' keys.", "Include both keys as lists of strings."
                 all_ids = (d.get("superseded") or []) + (d.get("evict") or []) + (d.get("archive") or [])
                 bad = [str(x) for x in all_ids if str(x) not in valid1]
                 if bad:
-                    return False, f"Nieistniejące ID: {bad}.", "Używaj wyłącznie dokładnych ID z listy."
+                    return False, f"Non-existent IDs: {bad}.", "Use only exact IDs from the list."
                 return True, "", ""
 
-            d1, err1, aborted = self._call_json_with_repair(p1, _v1, max_new_tokens=320, label="Etap 1", is_auto=is_auto)
+            d1, err1, aborted = self._call_json_with_repair(p1, _v1, max_new_tokens=320, label="Stage 1", is_auto=is_auto)
             if aborted:
-                print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                 return
             if d1:
                 sup_s = {str(x) for x in (d1.get("superseded") or [])}
@@ -2114,103 +2114,103 @@ class RVTTTEngine:
                     elif e["id"] in arch_s:
                         e["status"] = "ARCHIVED"
                 arch_msg = f" | ARCHIVED={sorted(arch_s)}" if use_archive or arch_s else ""
-                print(f"[{tag} ETAP 1 OK] SUPERSEDED={sorted(sup_s)} | EVICTED={sorted(ev_s)}{arch_msg}", flush=True)
+                print(f"[{tag} STAGE 1 OK] SUPERSEDED={sorted(sup_s)} | EVICTED={sorted(ev_s)}{arch_msg}", flush=True)
             else:
-                print(f"[{tag} ETAP 1 OSTRZEŻENIE] {err1}", flush=True)
+                print(f"[{tag} STAGE 1 WARNING] {err1}", flush=True)
 
-            # --- ETAP 2A + 2B: Wykrycie i scalanie duplikatów ---
+            # --- STAGE 2A + 2B: Duplicate detection and merging ---
             active2 = [e for e in work_ledger if e["status"] == "ACTIVE"]
             valid2 = {e["id"] for e in active2}
             n_act2 = len(active2)
             if n_act2 >= self._SLEEP_ARCHIVE_HIGH:
                 cap_note2 = (
-                    f"POJEMNOŚĆ PAMIĘCI ({n_act2}/{self._SLEEP_TARGET_CAP}): baza jest mocno zapełniona — "
-                    f"śmielej łącz drobne, pokrewne lekcje z tego samego obszaru w ogólniejsze, syntetyczne zasady.\n"
+                    f"MEMORY CAPACITY ({n_act2}/{self._SLEEP_TARGET_CAP}): the ledger is nearly full — "
+                    f"more proactively merge small related lessons from the same domain into broader, synthesized rules.\n"
                 )
             elif n_act2 >= self._SLEEP_ARCHIVE_WARN:
                 cap_note2 = (
-                    f"POJEMNOŚĆ PAMIĘCI ({n_act2}/{self._SLEEP_TARGET_CAP}): jeśli widzisz pokrewne drobne wpisy "
-                    f"z tego samego obszaru, możesz je połączyć w jedną spójniejszą zasadę.\n"
+                    f"MEMORY CAPACITY ({n_act2}/{self._SLEEP_TARGET_CAP}): if you see small related entries "
+                    f"from the same domain, you may combine them into one cohesive rule.\n"
                 )
             else:
                 cap_note2 = ""
             p2a = (
-                "ETAP 2A SNU — WYKRYCIE DUPLIKATÓW DO SCALENIA.\n"
-                "Pogrupuj ID wpisów opisujących TĘ SAMĄ zasadę, procedurę lub fakt (nawet jeśli używają innych słów).\n"
-                "Każda grupa musi mieć min. 2 ID; każde ID najwyżej w jednej grupie; nie łącz różnych tematów.\n"
+                "SLEEP STAGE 2A — DETECT DUPLICATES TO MERGE.\n"
+                "Group IDs of entries describing the SAME rule, procedure, or fact (even if worded differently).\n"
+                "Each group must have at least 2 IDs; each ID may appear in at most one group; do not merge unrelated topics.\n"
                 f"{cap_note2}"
-                "Zwróć WYŁĄCZNIE JSON: {\"groups\": [[\"m001\", \"m002\"], ...]}\n\n"
+                "Return ONLY JSON: {\"groups\": [[\"m001\", \"m002\"], ...]}\n\n"
                 + self._format_ledger_compact(active2)
             )
 
             def _v2a(d):
                 if "groups" not in d or not isinstance(d["groups"], list):
-                    return False, "Brak listy 'groups'.", "Zwróć {\"groups\": []} lub listę grup po min. 2 ID."
+                    return False, "Missing 'groups' list.", "Return {\"groups\": []} or a list of groups with at least 2 IDs each."
                 seen = set()
                 for gi, g in enumerate(d["groups"]):
                     if not isinstance(g, list) or len(g) < 2:
-                        return False, f"Grupa nr {gi+1} ma <2 ID.", "Każda grupa musi mieć min. 2 ID."
+                        return False, f"Group #{gi+1} has <2 IDs.", "Each group must contain at least 2 IDs."
                     for x in g:
                         sx = str(x)
                         if sx not in valid2:
-                            return False, f"Nieistniejące ID '{sx}'.", "Używaj wyłącznie ID z listy."
+                            return False, f"Non-existent ID '{sx}'.", "Use only IDs from the list."
                         if sx in seen:
-                            return False, f"Powtórzone ID '{sx}'.", "Każde ID może wystąpić tylko w jednej grupie."
+                            return False, f"Duplicate ID '{sx}'.", "Each ID may appear in at most one group."
                         seen.add(sx)
                 return True, "", ""
 
-            d2a, err2a, aborted = self._call_json_with_repair(p2a, _v2a, max_new_tokens=360, label="Etap 2A", is_auto=is_auto)
+            d2a, err2a, aborted = self._call_json_with_repair(p2a, _v2a, max_new_tokens=360, label="Stage 2A", is_auto=is_auto)
             if aborted:
-                print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                 return
             groups = [[str(x) for x in g] for g in d2a["groups"]] if d2a else []
-            print(f"[{tag} ETAP 2A OK] Wykryto {len(groups)} grup do scalenia.", flush=True)
+            print(f"[{tag} STAGE 2A OK] Detected {len(groups)} group(s) to merge.", flush=True)
             if groups:
                 m_ids, c_ids, aborted = self._sleep_merge_groups(work_ledger, groups, is_auto=is_auto)
                 if aborted:
-                    print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                    print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                     return
                 merged_ids.extend(m_ids)
                 created_merges.extend(c_ids)
 
-            # --- ETAP 3: Model sam wybiera do ~33% najważniejszych wpisów pod parafrazy ---
+            # --- STAGE 3: Model selects up to ~33% of key entries for paraphrasing ---
             active3 = [e for e in work_ledger if e["status"] == "ACTIVE"]
             valid3 = {e["id"] for e in active3}
             max_para = max(1, math.ceil(len(active3) * 0.33))
             p3_sel = (
-                f"ETAP 3A SNU — PRIORYTETYZACJA PAMIĘCI (max {max_para} wpisów).\n"
-                f"Wybierz samodzielnie do {max_para} (~33%) NAJWAŻNIEJSZYCH wpisów z poniższej listy "
-                "(niezależnie od tego, czy to FACT czy BEHAVIOR), które chcesz utrwalić najmocniej z dwóch ujęć.\n"
-                "Zwróć WYŁĄCZNIE krótki JSON: {\"ids\": [\"m001\", ...]}\n\n"
+                f"SLEEP STAGE 3A — MEMORY PRIORITIZATION (max {max_para} entries).\n"
+                f"Independently select up to {max_para} (~33%) of the MOST IMPORTANT entries from the list below "
+                "(whether FACT or BEHAVIOR) that you want to reinforce most strongly with a second phrasing.\n"
+                "Return ONLY concise JSON: {\"ids\": [\"m001\", ...]}\n\n"
                 + self._format_ledger_compact(active3)
             )
 
             def _v3_sel(d):
                 if "ids" not in d or not isinstance(d["ids"], list):
-                    return False, "Brak listy 'ids'.", "Zwróć {\"ids\": [...]}."
+                    return False, "Missing 'ids' list.", "Return {\"ids\": [...]}."
                 bad = [str(x) for x in d["ids"] if str(x) not in valid3]
                 if bad:
-                    return False, f"Nieistniejące ID: {bad}.", "Używaj wyłącznie ID z listy."
+                    return False, f"Non-existent IDs: {bad}.", "Use only IDs from the list."
                 return True, "", ""
 
-            d3_sel, _, aborted = self._call_json_with_repair(p3_sel, _v3_sel, max_new_tokens=200, label="Etap 3A", is_auto=is_auto)
+            d3_sel, _, aborted = self._call_json_with_repair(p3_sel, _v3_sel, max_new_tokens=200, label="Stage 3A", is_auto=is_auto)
             if aborted:
-                print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                 return
             chosen_ids = [str(x) for x in (d3_sel.get("ids") or [])][:max_para] if d3_sel else []
             need_para = [
                 e for e in active3
                 if e["id"] in chosen_ids and (len(str(e.get("alt_q") or "").strip()) < 8 or len(str(e.get("alt_a") or "").strip()) < 8)
             ]
-            print(f"[{tag} ETAP 3] Model wybrał {len(chosen_ids)}/{len(active3)} kluczowych wpisów (nowych parafraz: {len(need_para)}).", flush=True)
+            print(f"[{tag} STAGE 3] Model selected {len(chosen_ids)}/{len(active3)} key entries (new paraphrases: {len(need_para)}).", flush=True)
 
             for e in need_para:
                 p3 = (
-                    "ETAP 3B SNU — DRUGIE UJĘCIE (PARAFRAZA).\n"
-                    "Napisz drugie pytanie ('alt_q') i drugą odpowiedź ('alt_a') wyrażające DOKŁADNIE tę samą wiedzę innymi słowami, "
-                    "z praktycznej perspektywy. Zachowaj wszystkie nazwy własne, liczby i konkretne terminy w 'alt_a'.\n"
-                    "Zwróć WYŁĄCZNIE JSON: {\"alt_q\": \"...\", \"alt_a\": \"...\"}\n\n"
-                    f"ORYGINAŁ ({e['kind']}):\nQ: {e['q']}\nA: {e['a']}"
+                    "SLEEP STAGE 3B — SECOND PHRASING (PARAPHRASE).\n"
+                    "Write a second question ('alt_q') and a second answer ('alt_a') expressing the EXACT same knowledge in different words, "
+                    "from a practical perspective. Preserve all proper nouns, numbers, and specific terms inside 'alt_a'.\n"
+                    "Return ONLY JSON: {\"alt_q\": \"...\", \"alt_a\": \"...\"}\n\n"
+                    f"ORIGINAL ({e['kind']}):\nQ: {e['q']}\nA: {e['a']}"
                 )
 
                 tries_3b = [0]
@@ -2219,52 +2219,52 @@ class RVTTTEngine:
                     tries_3b[0] += 1
                     aq, aa = str(d.get("alt_q") or "").strip(), str(d.get("alt_a") or "").strip()
                     if len(aq) < 8 or len(aa) < 8:
-                        return False, "Pola 'alt_q' lub 'alt_a' są za krótkie (<8 znaków).", "Podaj pełne zdania."
+                        return False, "Fields 'alt_q' or 'alt_a' are too short (<8 chars).", "Provide complete sentences."
                     if aa.lower() == str(e["a"]).strip().lower():
-                        return False, "'alt_a' jest kopią oryginalnego 'a'.", "Przeformułuj 'alt_a' innymi słowami."
-                    return self._check_entry_length(aq, aa, tries_3b[0], f"Etap 3B: {e['id']}")
+                        return False, "'alt_a' is an exact copy of the original 'a'.", "Rephrase 'alt_a' using different words."
+                    return self._check_entry_length(aq, aa, tries_3b[0], f"Stage 3B: {e['id']}")
 
-                d3, _, aborted = self._call_json_with_repair(p3, _v3, max_new_tokens=560, label=f"Etap 3B: {e['id']}", is_auto=is_auto)
+                d3, _, aborted = self._call_json_with_repair(p3, _v3, max_new_tokens=560, label=f"Stage 3B: {e['id']}", is_auto=is_auto)
                 if aborted:
-                    print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                    print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                     return
                 if d3:
                     e["alt_q"] = str(d3["alt_q"]).strip()
                     e["alt_a"] = str(d3["alt_a"]).strip()
                     para_ok += 1
 
-            # --- ETAP 4: Audyt końcowy (TAK/NIE bez zbędnego pola reason) ---
+            # --- STAGE 4: Final audit (YES/NO without redundant reason field) ---
             active4 = [e for e in work_ledger if e["status"] == "ACTIVE"]
             valid4 = {e["id"] for e in active4}
             p4 = (
-                "ETAP 4 SNU — KONTROLA KOŃCOWA PAMIĘCI.\n"
-                "Sprawdź gotową listę przed wypaleniem w wagach LoRA: czy zostały oczywiste duplikaty, sprzeczności lub śmieci?\n"
-                "- Jeśli jest czysta: {\"ok\": true, \"extra_evict\": [], \"extra_merge\": []}\n"
-                "- Jeśli wymaga poprawki: {\"ok\": false, \"extra_evict\": [...], \"extra_merge\": [[...]]}\n"
-                "Zwróć WYŁĄCZNIE krótki JSON.\n\n"
+                "SLEEP STAGE 4 — FINAL MEMORY AUDIT.\n"
+                "Check the final list before burning into LoRA weights: are there any obvious duplicates, contradictions, or junk left?\n"
+                "- If clean: {\"ok\": true, \"extra_evict\": [], \"extra_merge\": []}\n"
+                "- If fixes are needed: {\"ok\": false, \"extra_evict\": [...], \"extra_merge\": [[...]]}\n"
+                "Return ONLY concise JSON.\n\n"
                 + self._format_ledger_compact(active4)
             )
 
             def _v4(d):
                 if "ok" not in d or not isinstance(d["ok"], bool):
-                    return False, "Brak logicznego pola 'ok' (true/false).", "Dodaj \"ok\": true lub false."
+                    return False, "Missing boolean field 'ok' (true/false).", "Add \"ok\": true or false."
                 ev = [str(x) for x in (d.get("extra_evict") or [])]
                 mg = d.get("extra_merge") or []
                 bad = [x for x in ev if x not in valid4]
                 for g in mg:
                     if not isinstance(g, list) or len(g) < 2:
-                        return False, f"Niepoprawna grupa w extra_merge: {g}.", "Każda grupa musi mieć min. 2 ID."
+                        return False, f"Invalid group in extra_merge: {g}.", "Each group must contain at least 2 IDs."
                     bad.extend([str(x) for x in g if str(x) not in valid4])
                 if bad:
-                    return False, f"Nieistniejące ID: {bad}.", "Używaj wyłącznie ID z listy."
+                    return False, f"Non-existent IDs: {bad}.", "Use only IDs from the list."
                 return True, "", ""
 
-            d4, _, aborted = self._call_json_with_repair(p4, _v4, max_new_tokens=260, label="Etap 4: Audyt", is_auto=is_auto)
+            d4, _, aborted = self._call_json_with_repair(p4, _v4, max_new_tokens=260, label="Stage 4: Audit", is_auto=is_auto)
             if aborted:
-                print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                 return
             if d4 and not d4["ok"]:
-                print(f"[{tag} ETAP 4] Audyt wykrył poprawki — uruchamiam 1 rundę naprawczą...", flush=True)
+                print(f"[{tag} STAGE 4] Audit found issues — running 1 cleanup pass...", flush=True)
                 ex_ev = {str(x) for x in (d4.get("extra_evict") or [])}
                 for e in active4:
                     if e["id"] in ex_ev:
@@ -2274,16 +2274,16 @@ class RVTTTEngine:
                 if ex_mg:
                     m2, c2, aborted = self._sleep_merge_groups(work_ledger, ex_mg, is_auto=is_auto)
                     if aborted:
-                        print("[AUTO-SEN] Przerwano przed wypalaniem (nowe zapytanie z Harnessa) — odłożono na później.", flush=True)
+                        print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                         return
                     merged_ids.extend(m2)
                     created_merges.extend(c2)
             elif d4:
-                print(f"[{tag} ETAP 4 OK] Audyt zatwierdzony.", flush=True)
+                print(f"[{tag} STAGE 4 OK] Audit passed.", flush=True)
 
-            # --- ETAP 5: Wypalanie wag LoRA (blokada portu na ~5-6 min) ---
+            # --- STAGE 5: Burning LoRA weights (blocks API port for ~5-6 min) ---
             if self._should_abort_autosleep(is_auto):
-                print("[AUTO-SEN] Przerwano tuż przed Etapem 5 — odłożono na później.", flush=True)
+                print("[AUTO-SLEEP] Preempted right before Stage 5 — deferred for later.", flush=True)
                 return
 
             self.state.sleeping = True
@@ -2295,26 +2295,26 @@ class RVTTTEngine:
 
             dt_tot = round(time.time() - t0, 1)
             print(
-                f"[{tag} ZAKOŃCZONY] Wpisy: {len(active_start)}->{len(survivors)} (parafrazy +{para_ok}) | "
-                f"Czas={dt_tot}s | ep={res.get('epochs', 0)} kroki={res.get('steps', 0)} | "
+                f"[{tag} COMPLETE] Entries: {len(active_start)}->{len(survivors)} (paraphrases +{para_ok}) | "
+                f"Time={dt_tot}s | ep={res.get('epochs', 0)} steps={res.get('steps', 0)} | "
                 f"CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)} | KL={res['kl']} | P99={res.get('p99_kl', 0)} | "
                 f"retry={res.get('retried', False)} | rollback={res['rolled_back']}",
                 flush=True,
             )
             self.append_journal(
-                f"{tag} (4-ETAPOWY + MINI-BATCH W4)",
-                f"- **Wpisy:** `{len(active_start)} -> {len(survivors)}` | **Czas:** `{dt_tot}s` | **Nowe parafrazy (~33%):** `{para_ok}`\n"
-                f"- **Odwołane (`SUPERSEDED`):** `{sorted(sup_s)}` | **Śmieci (`EVICTED`):** `{sorted(ev_s)}` | **Archiwum (`ARCHIVED`):** `{sorted(arch_s)}`\n"
-                f"- **Scalone (`MERGED`):** `{merged_ids}` → `{created_merges}`\n"
-                f"- **Wypalanie:** epoki=`{res.get('epochs', 0)}`, kroki=`{res.get('steps', 0)}`, `avg/max CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)}`\n"
-                f"- **Dryf:** `KL={res['kl']}` | `P99={res.get('p99_kl', 0)}` | `retry={res.get('retried', False)}` | `rollback={res['rolled_back']}`",
+                f"{tag} (4-STAGE + MINI-BATCH W4)",
+                f"- **Entries:** `{len(active_start)} -> {len(survivors)}` | **Time:** `{dt_tot}s` | **New paraphrases (~33%):** `{para_ok}`\n"
+                f"- **Superseded (`SUPERSEDED`):** `{sorted(sup_s)}` | **Evicted (`EVICTED`):** `{sorted(ev_s)}` | **Archived (`ARCHIVED`):** `{sorted(arch_s)}`\n"
+                f"- **Merged (`MERGED`):** `{merged_ids}` → `{created_merges}`\n"
+                f"- **Burn:** epochs=`{res.get('epochs', 0)}`, steps=`{res.get('steps', 0)}`, `avg/max CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)}`\n"
+                f"- **Drift:** `KL={res['kl']}` | `P99={res.get('p99_kl', 0)}` | `retry={res.get('retried', False)}` | `rollback={res['rolled_back']}`",
             )
         finally:
             self.state.sleeping = False
 
 
 # =====================================================================
-# 5. BRAMKA OPENAI API (PORT 8000) + KONTRAKT TTT-2 & SLEEPING
+# 5. OPENAI API GATEWAY (PORT 8000) + TTT-2 & SLEEPING CONTRACT
 # =====================================================================
 state = GatewayState()
 engine: Optional[RVTTTEngine] = None
@@ -2385,9 +2385,9 @@ async def list_models(request: Request):
 async def chat_completions(request: Request):
     check_auth(request)
     if engine is None:
-        raise HTTPException(status_code=503, detail="Silnik jeszcze się ładuje.")
+        raise HTTPException(status_code=503, detail="Engine is still loading.")
     if state.switching:
-        raise HTTPException(status_code=503, detail="Trwa przełączanie modelu PyTorch, spróbuj za chwilę.")
+        raise HTTPException(status_code=503, detail="Switching PyTorch model, please try again shortly.")
     if state.sleeping:
         return JSONResponse(
             status_code=503,
@@ -2443,49 +2443,49 @@ async def chat_completions(request: Request):
 
 
 # =====================================================================
-# 6. INTERAKTYWNE MENU TERMINALOWE NA PODZIE
+# 6. INTERACTIVE TERMINAL MENU ON POD
 # =====================================================================
 def print_menu():
     active_n = sum(1 for e in engine.ledger if e["status"] == "ACTIVE")
     q_n = engine.learn_queue.qsize()
     mode_desc = {
-        "AUTO": f"AUTO (scale={state.rv_scale:.2f}, Destylator sam filtruje wiedzę vs ślepe RV)",
-        "RV": f"ŚLEPA SESJA RV (scale={state.rv_scale:.2f}, zapis ZAMROŻONY)",
-        "BASELINE": "CZYSTY BASELINE (adapter WYŁĄCZONY, scale=0.00)",
+        "AUTO": f"AUTO (scale={state.rv_scale:.2f}, Distiller automatically filters knowledge vs blind RV)",
+        "RV": f"BLIND RV SESSION (scale={state.rv_scale:.2f}, memory writes FROZEN)",
+        "BASELINE": "PURE BASELINE (adapter DISABLED, scale=0.00)",
     }[state.mode]
     other_var = "head10" if state.model_variant == "itHead" else "itHead"
 
     print("\n" + "=" * 78)
     print(f"   RV TTT GATEWAY (PyTorch NF4) — PORT {EXTERNAL_PORT} | API: {FIXED_API_MODEL_NAME}")
     print("=" * 78)
-    print(f"   MODEL AKTYWNY: [{state.model_variant}] {MODEL_VARIANTS[state.model_variant]['label']}")
-    print(f"   PLIKI PAMIĘCI: {engine.adapter_path.name} | {engine.ledger_path.name}")
-    print(f"   TRYB PAMIĘCI : {mode_desc}")
-    print(f"   SAMPLER LIVE : {state.sampler_desc()}")
-    print(f"   MYŚLENIE     : {'WŁĄCZONE (enable_thinking=True)' if state.enable_thinking else 'WYŁĄCZONE (enable_thinking=False)'}")
-    print(f"   PAMIĘĆ TTT   : {active_n} aktywnych wpisów | KL={state.last_kl:.4f} | P99={state.last_p99_kl:.4f} | Kolejka={q_n}")
-    as_str = "WŁĄCZONY" if state.auto_sleep_enabled else "WYŁĄCZONY"
-    run_str = "BUSY (automat)" if state.run_busy else "idle"
-    print(f"   AUTO-SEN     : {as_str} (nowych={state.new_entries_since_sleep}/{state.auto_sleep_min_new}, stan={run_str})")
+    print(f"   ACTIVE MODEL : [{state.model_variant}] {MODEL_VARIANTS[state.model_variant]['label']}")
+    print(f"   MEMORY FILES : {engine.adapter_path.name} | {engine.ledger_path.name}")
+    print(f"   MEMORY MODE  : {mode_desc}")
+    print(f"   LIVE SAMPLER : {state.sampler_desc()}")
+    print(f"   THINKING     : {'ON (enable_thinking=True)' if state.enable_thinking else 'OFF (enable_thinking=False)'}")
+    print(f"   TTT MEMORY   : {active_n} active entries | KL={state.last_kl:.4f} | P99={state.last_p99_kl:.4f} | Queue={q_n}")
+    as_str = "ON" if state.auto_sleep_enabled else "OFF"
+    run_str = "BUSY (auto-run)" if state.run_busy else "idle"
+    print(f"   AUTO-SLEEP   : {as_str} (new={state.new_entries_since_sleep}/{state.auto_sleep_min_new}, state={run_str})")
     print("-" * 78)
-    print("   SAMPLER (przełączanie w locie):")
+    print("   SAMPLER (switch on the fly):")
     for k in ("1", "2", "3", "4"):
         pid = KEY_TO_PRESET[k]
         mark = ">>>" if state.sampler_preset == pid else "   "
         print(f"   {mark} [{k}] {SAMPLER_PRESETS[pid]['label']}")
     mark_f = ">>>" if state.sampler_preset == "custom_fixed" else "   "
-    print(f"   {mark_f} [f] Własna stała temperatura (obecnie T={state.custom_fixed_temp:.2f}, np. 0.90 / 1.00 / 1.35)")
+    print(f"   {mark_f} [f] Custom fixed temperature (current T={state.custom_fixed_temp:.2f}, e.g. 0.90 / 1.00 / 1.35)")
     print("-" * 78)
-    print("   STEROWANIE MODELEM I PAMIĘCIĄ:")
-    print(f"       [m] PRZEŁĄCZ MODEL -> {other_var} (pełne przeładowanie, stała nazwa API)")
-    print("       [t] Przełącz myślenie (enable_thinking: OFF <-> ON)")
-    print("       [r] Przełącz tryb pamięci (AUTO -> RV -> BASELINE)")
-    print("       [k] Zmień siłę LoRA (scale: np. 0.65 / 0.85 / 1.00)")
-    print("       [s] Uruchom Cykl Snu teraz (4 etapy + Mini-batch W4)")
-    print("       [a] Przełącz Auto-Sen (OFF <-> ON; domyślnie OFF, z blokadą sesji RV)")
-    print("       [l] Podgląd ostatnich wpisów w rejestrze pamięci")
-    print("       [x] Wyzeruj pamięć TTT (czysty start)")
-    print("       [q] Zapisz stan i zamknij serwer")
+    print("   MODEL & MEMORY CONTROLS:")
+    print(f"       [m] SWITCH MODEL -> {other_var} (full reload, fixed API name)")
+    print("       [t] Toggle thinking (enable_thinking: OFF <-> ON)")
+    print("       [r] Cycle memory mode (AUTO -> RV -> BASELINE)")
+    print("       [k] Change LoRA strength (scale: e.g. 0.65 / 0.85 / 1.00)")
+    print("       [s] Run Sleep Cycle now (4 stages + Mini-batch W4)")
+    print("       [a] Toggle Auto-Sleep (OFF <-> ON; OFF by default, locked during RV sessions)")
+    print("       [l] List active entries in memory ledger")
+    print("       [x] Reset TTT memory (clean start)")
+    print("       [q] Save state and shut down server")
     print("=" * 78)
 
 
@@ -2497,10 +2497,10 @@ def main():
     server = uvicorn.Server(config)
     t_srv = threading.Thread(target=server.run, daemon=True)
     t_srv.start()
-    print(f"\n[PORT {EXTERNAL_PORT}] Bramka gotowa pod http://0.0.0.0:{EXTERNAL_PORT}/v1", flush=True)
+    print(f"\n[PORT {EXTERNAL_PORT}] Gateway ready at http://0.0.0.0:{EXTERNAL_PORT}/v1", flush=True)
 
     def _cleanup(*_):
-        print("\n[EXIT] Zapisywanie stanu i zamykanie...", flush=True)
+        print("\n[EXIT] Saving state and shutting down...", flush=True)
         try:
             with engine.gpu_lock:
                 engine.save_state_unlocked()
@@ -2513,65 +2513,65 @@ def main():
 
     while True:
         print_menu()
-        ch = input("Wybór [1-4 / f / m / t / r / k / s / a / l / x / q]: ").strip().lower()
+        ch = input("Choice [1-4 / f / m / t / r / k / s / a / l / x / q]: ").strip().lower()
         if ch in KEY_TO_PRESET:
             state.sampler_preset = KEY_TO_PRESET[ch]
-            print(f"[OK] Aktywny sampler: {state.sampler_desc()}")
+            print(f"[OK] Active sampler: {state.sampler_desc()}")
         elif ch == "f":
-            val = input(f"Podaj nową stałą temperaturę (obecnie {state.custom_fixed_temp:.2f}, np. 0.90 lub 1.00): ").strip()
+            val = input(f"Enter new fixed temperature (current {state.custom_fixed_temp:.2f}, e.g. 0.90 or 1.00): ").strip()
             try:
                 t_val = float(val.replace(",", "."))
                 if 0.05 <= t_val <= 3.0:
                     state.custom_fixed_temp = t_val
                     state.sampler_preset = "custom_fixed"
-                    print(f"[OK] Aktywny sampler: {state.sampler_desc()}")
+                    print(f"[OK] Active sampler: {state.sampler_desc()}")
                 else:
-                    print("[BŁĄD] Zakres temperatury: 0.05 – 3.00")
+                    print("[ERROR] Temperature range: 0.05 – 3.00")
             except ValueError:
-                print("[BŁĄD] Podaj poprawną liczbę (np. 0.90).")
+                print("[ERROR] Please enter a valid number (e.g. 0.90).")
         elif ch == "t":
             state.enable_thinking = not state.enable_thinking
-            print(f"[OK] Myślenie (enable_thinking): {'WŁĄCZONE' if state.enable_thinking else 'WYŁĄCZONE'}")
+            print(f"[OK] Thinking (enable_thinking): {'ON' if state.enable_thinking else 'OFF'}")
         elif ch == "m":
             other = "head10" if state.model_variant == "itHead" else "itHead"
             engine.switch_model_variant(other)
         elif ch == "r":
             order = ["AUTO", "RV", "BASELINE"]
             state.mode = order[(order.index(state.mode) + 1) % len(order)]
-            print(f"[OK] Tryb pamięci przełączony na: {state.mode}")
+            print(f"[OK] Memory mode switched to: {state.mode}")
         elif ch == "k":
-            val = input(f"Nowy rv_scale w trybie RV (obecnie {state.rv_scale:.2f}, np. 0.50 / 0.65 / 0.80 / 1.00): ").strip()
+            val = input(f"New rv_scale in RV mode (current {state.rv_scale:.2f}, e.g. 0.50 / 0.65 / 0.80 / 1.00): ").strip()
             try:
                 sc = float(val.replace(",", "."))
                 if 0.0 <= sc <= 1.5:
                     state.rv_scale = sc
                     print(f"[OK] rv_scale = {state.rv_scale:.2f}")
                 else:
-                    print("[BŁĄD] Zakres skali: 0.00 – 1.50")
+                    print("[ERROR] Scale range: 0.00 – 1.50")
             except ValueError:
-                print("[BŁĄD] Podaj poprawną liczbę.")
+                print("[ERROR] Please enter a valid number.")
         elif ch == "s":
             engine.run_sleep_cycle(is_auto=False)
         elif ch == "a":
             state.auto_sleep_enabled = not state.auto_sleep_enabled
-            print(f"[OK] Auto-Sen: {'WŁĄCZONY (próg 10 wpisów + 5 min ciszy, blokada podczas sesji RV)' if state.auto_sleep_enabled else 'WYŁĄCZONY'}")
+            print(f"[OK] Auto-Sleep: {'ON (threshold 10 entries + 5 min idle, locked during RV sessions)' if state.auto_sleep_enabled else 'OFF'}")
         elif ch == "l":
             active = sorted([e for e in engine.ledger if e["status"] == "ACTIVE"], key=lambda x: (-float(x.get("weight", 1.0)), x["id"]))
-            print(f"\n=== AKTYWNE WPISY W LoRA ({len(active)} / wszystkich {len(engine.ledger)}) ===")
+            print(f"\n=== ACTIVE ENTRIES IN LoRA ({len(active)} / total {len(engine.ledger)}) ===")
             for e in active:
                 print(f"\n[{e['id']}] {e['kind']} | w={e['weight']} | rep={e.get('repeats', 1)} | {e.get('turn', '-')}")
                 print(f"  Q: {e['q']}")
                 print(f"  A: {e['a']}")
-            print(f"\n[PLIKI] Pełny stan: {engine.memory_md_path}")
-            print(f"[PLIKI] Dziennik  : {engine.journal_path}")
+            print(f"\n[FILES] Full state: {engine.memory_md_path}")
+            print(f"[FILES] Journal   : {engine.journal_path}")
         elif ch == "x":
-            confirm = input("Na pewno wyzerować całą pamięć TTT? Wpisz 'tak': ").strip().lower()
-            if confirm == "tak":
+            confirm = input("Are you sure you want to wipe all TTT memory? Type 'yes': ").strip().lower()
+            if confirm == "yes":
                 engine.reset_memory()
         elif ch == "q":
             with engine.gpu_lock:
                 engine.save_state_unlocked()
-            print("[OK] Stan zapisany. Zamknięto RV TTT Gateway.")
+            print("[OK] State saved. RV TTT Gateway shut down.")
             break
 
 
