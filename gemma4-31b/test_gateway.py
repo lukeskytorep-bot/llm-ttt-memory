@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Pakiet testów regresyjnych CPU-only dla rv_ttt_gateway.py (< 3s, bez GPU i bez wag 31B).
+CPU-only regression suite for rv_ttt_gateway.py (target runtime under 3 seconds, no GPU or 31B weights required).
 
-Pokrywa scenariusze:
-1. Izolacja head10 vs itHead (kolejka learn_queue, switch_model_variant, wyścig wątku tła).
-2. Tryby pamięci (AUTO / RV / BASELINE) oraz autonomia Destylatora w AUTO (sync + stream SSE).
-3. Kontrakt TTT-2 (X-RV-Run-State: busy, POST /v1/rv/idle z Bearer auth, timeout run_busy_timeout_sec).
-4. Kontrakt 503 SLEEPING (Retry-After: 30, brak klucza 'detail') oraz GET /v1/ttt/status.
-5. Spójność startu (active_variant.txt vs RV_MODEL_VARIANT vs domyślny itHead) i walidacja RV_MODEL_ID.
+Test coverage
+1. Isolation between head10 and itHead (learn_queue, switch_model_variant, and background thread races).
+2. Memory modes (AUTO / RV / BASELINE) and independent filtering by the Distiller in AUTO (sync and SSE streaming).
+3. TTT-2 contract (X-RV-Run-State: busy, Bearer authentication for POST /v1/rv/idle, and run_busy_timeout_sec).
+4. HTTP 503 SLEEPING (Retry-After: 30, no 'detail' key) and GET /v1/ttt/status.
+5. Startup precedence (RV_MODEL_VARIANT, active_variant.txt, then itHead by default) and RV_MODEL_ID validation.
 """
 
 import json
@@ -28,10 +28,10 @@ import rv_ttt_gateway as gw
 
 
 # =====================================================================
-# ATRAPY (MOCKS) MODELU / TOKENIZERA / TENSORÓW CPU-ONLY
+# CPU-ONLY MOCKS FOR THE MODEL, TOKENIZER, AND TENSORS
 # =====================================================================
 class FakeTensor:
-    """Lekka atrapa tensora 1D/2D działająca na czystym Pythonie (0 MB VRAM)."""
+    """Lightweight 1D/2D tensor mock implemented in pure Python (0 MB VRAM)."""
 
     def __init__(self, data: Any):
         self.data = data
@@ -101,12 +101,12 @@ class FakeTokenizer:
     def decode(self, ids: Any, skip_special_tokens: bool = True) -> str:
         raw = ids.data if isinstance(ids, FakeTensor) else ids
         if raw == [901, 902, 903]:
-            return "Zrozumiałem, zapamiętuję ważną informację testową."
+            return "Understood. I'll remember this important test information."
         return f"decoded_{len(raw)}"
 
 
 class FakeStreamer:
-    """Atrapa TextIteratorStreamer pod testy generate_chat_stream bez transformers."""
+    """Mock TextIteratorStreamer for testing generate_chat_stream without a real streamer."""
 
     def __init__(self, tokenizer: Any, skip_prompt: bool = True, skip_special_tokens: bool = True, timeout: float = 5.0):
         self._q: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -162,15 +162,15 @@ class FakeModel:
                 proc.temps_log.extend([0.85, 0.85, 0.85])
         streamer = kwargs.get("streamer")
         if streamer is not None and hasattr(streamer, "put_text"):
-            streamer.put_text("Zrozumiałem, ")
-            streamer.put_text("odpowiedź streamowana.")
+            streamer.put_text("Understood. ")
+            streamer.put_text("This is a streamed response.")
             streamer.end()
         return FakeTensor([in_row + [901, 902, 903]])
 
 
 @pytest.fixture
 def isolated_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Konfiguruje odizolowany STATE_DIR w tmp_path i lekką atrapę silnika RVTTTEngine bez GPU."""
+    """Set up an isolated STATE_DIR under tmp_path and a lightweight CPU-only RVTTTEngine mock."""
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -224,16 +224,16 @@ def isolated_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return 0.05, 0.12, 0.20
 
     def _fake_distill_exchange_unlocked(self: gw.RVTTTEngine, user_txt: str, asst_txt: str):
-        if "SMIEC_TRIGGER" in user_txt:
+        if "JUNK_TRIGGER" in user_txt:
             return []
         return [
             {
-                "q": f"Pytanie kontrolne o: {user_txt[:60]}",
-                "a": f"Trwała wiedza zapisana z odpowiedzi: {user_txt[:60]} -> {asst_txt[:60]}",
+                "q": f"Test question about {user_txt[:60]}",
+                "a": f"Long-term knowledge extracted from the response: {user_txt[:60]} -> {asst_txt[:60]}",
                 "source_text": f"USER: {user_txt}\nASSISTANT: {asst_txt}",
                 "weight": 1.0,
                 "repeats": 1,
-                "importance": "WAZNE",
+                "importance": "IMPORTANT",
                 "kind": "FACT",
             }
         ]
@@ -278,7 +278,7 @@ def isolated_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     yield st, eng, state_dir
 
-    # Czyste zamknięcie wątku _background_learn_loop po teście
+    # Shut down the _background_learn_loop thread cleanly after the test.
     eng.state.switching = False
     eng.state.run_busy = False
     eng.live_waiting = 0
@@ -289,44 +289,44 @@ def isolated_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _make_engine_quiet(eng: gw.RVTTTEngine) -> None:
-    """Ustawia znaczniki czasu >6s wstecz, aby _wait_for_quiet_gpu przepuszczał natychmiast."""
+    """Backdate timestamps by over six seconds so _wait_for_quiet_gpu returns immediately."""
     past = time.time() - 20.0
     eng.state.last_request_ts = past
     eng.last_reply_ts = past
 
 
 # =====================================================================
-# SCENARIUSZ 1: IZOLACJA head10 vs itHead (kolejka + wyścig wątku tła)
+# SCENARIO 1 — ISOLATION BETWEEN head10 AND itHead (QUEUE AND BACKGROUND THREAD RACES)
 # =====================================================================
 def test_1_variant_isolation_head10_never_leaks_into_ithead(isolated_gateway):
     st, eng, state_dir = isolated_gateway
 
-    # Przełączamy najpierw na head10
+    # Switch to head10 first.
     eng.switch_model_variant("head10")
     assert st.model_variant == "head10"
     assert eng.variant_epoch == 1
     head10_epoch = eng.variant_epoch
 
-    # Zatrzymujemy przetwarzanie w tle (run_busy=True), żeby wpisy z head10 zostały w kolejce
+    # Pause background processing with run_busy=True to keep head10 entries in the queue.
     st.run_busy = True
-    eng.learn_queue.put(("SEKRET_HEAD10_KOLEJKA_1", "Odpowiedź head10 nr 1", "rv/post", "head10", head10_epoch))
-    eng.learn_queue.put(("SEKRET_HEAD10_KOLEJKA_2", "Odpowiedź head10 nr 2", "rv/post", "head10", head10_epoch))
+    eng.learn_queue.put(("SECRET_HEAD10_QUEUE_1", "head10 response 1", "rv/post", "head10", head10_epoch))
+    eng.learn_queue.put(("SECRET_HEAD10_QUEUE_2", "head10 response 2", "rv/post", "head10", head10_epoch))
     assert eng.learn_queue.qsize() == 2
 
-    # Przełączamy na itHead — kolejka z head10 musi zostać opróżniona PRZED podpięciem ścieżek itHead
+    # Switching to itHead must clear the head10 queue before the engine adopts the itHead paths.
     eng.switch_model_variant("itHead")
     assert st.model_variant == "itHead"
     assert eng.variant_epoch == 2
     assert eng.learn_queue.qsize() == 0
 
-    # Dodatkowo symulujemy wyścig: spóźniony wpis z head10 (lub stara 3-krotka bez epoki) wpada po przełączeniu,
-    # a zaraz po nim legalny wpis z bieżącego wariantu itHead@ep2.
+    # Simulate a race by queuing a late head10 entry and a legacy three-item tuple after the switch.
+    # Follow them with a valid entry from the current itHead epoch.
     _make_engine_quiet(eng)
-    eng.learn_queue.put(("SEKRET_HEAD10_SPOZNIONY", "Odpowiedź spóźniona z head10", "rv/post", "head10", head10_epoch))
-    eng.learn_queue.put(("SEKRET_HEAD10_BEZ_EPOKI", "Stary format 3-krotki", "rv/post"))
-    eng.learn_queue.put(("LEGALNY_WPIS_ITHEAD_OK", "Poprawna wiedza dla itHead", "chat", "itHead", eng.variant_epoch))
+    eng.learn_queue.put(("SECRET_HEAD10_LATE", "Late response from head10", "rv/post", "head10", head10_epoch))
+    eng.learn_queue.put(("SECRET_HEAD10_NO_EPOCH", "Legacy three-item tuple", "rv/post"))
+    eng.learn_queue.put(("VALID_ENTRY_ITHEAD_OK", "Valid knowledge for itHead", "chat", "itHead", eng.variant_epoch))
 
-    # Czekamy aż wątek _background_learn_loop przetworzy paczkę
+    # Wait for _background_learn_loop to process the batch.
     deadline = time.time() + 2.0
     while time.time() < deadline:
         if eng.learn_queue.empty() and not eng.is_learning and len(eng.ledger) >= 1:
@@ -345,20 +345,20 @@ def test_1_variant_isolation_head10_never_leaks_into_ithead(isolated_gateway):
     journal_raw = journal_ithead_file.read_text(encoding="utf-8")
     adapter_raw = adapter_ithead_file.read_text(encoding="utf-8")
 
-    # Żaden ślad z head10 nie mógł trafić do plików itHead
-    for forbidden in ("SEKRET_HEAD10_KOLEJKA_1", "SEKRET_HEAD10_KOLEJKA_2", "SEKRET_HEAD10_SPOZNIONY", "SEKRET_HEAD10_BEZ_EPOKI"):
+    # Verify that no head10 data reached the itHead files.
+    for forbidden in ("SECRET_HEAD10_QUEUE_1", "SECRET_HEAD10_QUEUE_2", "SECRET_HEAD10_LATE", "SECRET_HEAD10_NO_EPOCH"):
         assert forbidden not in ledger_raw
         assert forbidden not in journal_raw
         assert forbidden not in adapter_raw
 
-    # Natomiast legalny wpis z itHead został poprawnie zapisany
-    assert "LEGALNY_WPIS_ITHEAD_OK" in ledger_raw
-    assert "LEGALNY_WPIS_ITHEAD_OK" in journal_raw
-    assert "LEGALNY_WPIS_ITHEAD_OK" in adapter_raw
+    # Verify that all three files contain the valid itHead entry.
+    assert "VALID_ENTRY_ITHEAD_OK" in ledger_raw
+    assert "VALID_ENTRY_ITHEAD_OK" in journal_raw
+    assert "VALID_ENTRY_ITHEAD_OK" in adapter_raw
 
 
 def test_1b_mid_distill_variant_switch_discards_inflight_item(isolated_gateway, monkeypatch):
-    """Sprawdza wyścig w trakcie pracy Destylatora: wątek pobrał wpis z head10 przed switch_model_variant."""
+    """Test a race where the Distiller picks up a head10 entry before switch_model_variant runs."""
     st, eng, state_dir = isolated_gateway
     eng.switch_model_variant("head10")
     head10_ep = eng.variant_epoch
@@ -374,15 +374,15 @@ def test_1b_mid_distill_variant_switch_discards_inflight_item(isolated_gateway, 
     monkeypatch.setattr(eng, "_distill_exchange_unlocked", _slow_distill)
     _make_engine_quiet(eng)
 
-    # Wrzucamy wpis dla head10 — wątek tła zaraz wejdzie w _distill_exchange_unlocked pod gpu_lock
-    eng.learn_queue.put(("INFLIGHT_HEAD10_RACE", "Odpowiedź w locie z head10", "chat", "head10", head10_ep))
+    # Queue a head10 entry so the worker calls _distill_exchange_unlocked while holding gpu_lock.
+    eng.learn_queue.put(("INFLIGHT_HEAD10_RACE", "In-flight response from head10", "chat", "head10", head10_ep))
     assert distill_entered.wait(timeout=1.5)
 
-    # W tym samym momencie przełączamy model na itHead (czeka na zwolnienie gpu_lock po Destylatorze i podbija epokę)
+    # Switch to itHead while the Distiller runs. The switch waits for gpu_lock and increments the epoch.
     eng.switch_model_variant("itHead")
     _make_engine_quiet(eng)
 
-    # Dajemy wątkowi tła chwilę na dokończenie obrotu pętli
+    # Give the worker time to finish this iteration.
     deadline = time.time() + 1.5
     while eng.is_learning and time.time() < deadline:
         time.sleep(0.02)
@@ -396,20 +396,20 @@ def test_1b_mid_distill_variant_switch_discards_inflight_item(isolated_gateway, 
 
 
 # =====================================================================
-# SCENARIUSZ 2: TRYBY PAMIĘCI (AUTO / RV / BASELINE) + AUTONOMIA W AUTO
+# SCENARIO 2 — MEMORY MODES (AUTO / RV / BASELINE) AND DISTILLER AUTONOMY IN AUTO
 # =====================================================================
 def test_2_memory_modes_auto_rv_baseline_sync_and_stream(isolated_gateway):
     st, eng, _state_dir = isolated_gateway
 
-    # Zatrzymujemy konsumpcję kolejki przez wątek tła (run_busy=True), aby precyzyjnie zbadać zawartość learn_queue
+    # Pause the worker with run_busy=True so we can inspect learn_queue.
     eng.switch_model_variant("head10")
     expected_ep = eng.variant_epoch
     st.run_busy = True
 
-    # 1) Tryb AUTO (sync + stream + dowolne nagłówki X-RV-Activity): wszystko trafia do kolejki z (variant, epoch)
+    # 1) AUTO queues both sync and streaming responses with (variant, epoch) for any X-RV-Activity.
     st.mode = "AUTO"
     res_auto = eng.generate_chat_sync(
-        [{"role": "user", "content": "Ważna reguła kalibracyjna w trybie AUTO"}],
+        [{"role": "user", "content": "Important calibration rule in AUTO mode"}],
         max_tokens=64,
         activity_tag="blind_rv/touch1",
     )
@@ -418,16 +418,16 @@ def test_2_memory_modes_auto_rv_baseline_sync_and_stream(isolated_gateway):
     item_sync = eng.learn_queue.get_nowait()
     assert len(item_sync) == 5
     u_txt, reply, act_tag, item_var, item_ep = item_sync
-    assert "Ważna reguła kalibracyjna" in u_txt
+    assert "Important calibration rule" in u_txt
     assert reply == res_auto["text"]
     assert act_tag == "blind_rv/touch1"
     assert item_var == "head10"
     assert item_ep == expected_ep
 
-    # Sprawdzenie streamu SSE w trybie AUTO
+    # Check SSE streaming in AUTO mode.
     chunks = list(
         eng.generate_chat_stream(
-            [{"role": "user", "content": "Zapytanie streamowane w trybie AUTO"}],
+            [{"role": "user", "content": "Streaming request in AUTO mode"}],
             max_tokens=64,
             activity_tag="chat/stream",
         )
@@ -439,21 +439,21 @@ def test_2_memory_modes_auto_rv_baseline_sync_and_stream(isolated_gateway):
     assert item_stream[3] == "head10"
     assert item_stream[4] == expected_ep
 
-    # 2) Tryb RV: kolejka pozostaje pusta (sync i stream)
+    # 2) RV keeps the queue empty for both sync and streaming requests.
     st.mode = "RV"
-    eng.generate_chat_sync([{"role": "user", "content": "Ślepa sesja RV — bez zapisu"}], max_tokens=64)
-    list(eng.generate_chat_stream([{"role": "user", "content": "Ślepa sesja RV stream"}], max_tokens=64))
+    eng.generate_chat_sync([{"role": "user", "content": "Blind RV session without memory writes"}], max_tokens=64)
+    list(eng.generate_chat_stream([{"role": "user", "content": "Streaming blind RV session"}], max_tokens=64))
     assert eng.learn_queue.empty()
 
-    # 3) Tryb BASELINE: kolejka pozostaje pusta (sync i stream)
+    # 3) BASELINE keeps the queue empty for both sync and streaming requests.
     st.mode = "BASELINE"
-    eng.generate_chat_sync([{"role": "user", "content": "Czysty baseline — bez zapisu"}], max_tokens=64)
-    list(eng.generate_chat_stream([{"role": "user", "content": "Czysty baseline stream"}], max_tokens=64))
+    eng.generate_chat_sync([{"role": "user", "content": "Pure baseline without memory writes"}], max_tokens=64)
+    list(eng.generate_chat_stream([{"role": "user", "content": "Streaming baseline request"}], max_tokens=64))
     assert eng.learn_queue.empty()
 
 
 # =====================================================================
-# SCENARIUSZ 3: KONTRAKT TTT-2 (busy / idle + Bearer + timeout 900s)
+# SCENARIO 3 — TTT-2 CONTRACT (BUSY / IDLE, BEARER AUTHENTICATION, 900-SECOND TIMEOUT)
 # =====================================================================
 def test_3_ttt2_busy_idle_contract_and_timeout(isolated_gateway, monkeypatch):
     st, eng, _state_dir = isolated_gateway
@@ -464,18 +464,18 @@ def test_3_ttt2_busy_idle_contract_and_timeout(isolated_gateway, monkeypatch):
     assert st.run_busy_timeout_sec == 900
     assert st.run_busy is False
 
-    # 1) Zapytanie z X-RV-Run-State: busy ustawia run_busy=True
+    # 1) A request with X-RV-Run-State: busy sets run_busy=True.
     resp = client.post(
         "/v1/chat/completions",
         headers={**auth_hdr, "X-RV-Run-State": "busy", "X-RV-Activity": "harness", "X-RV-Phase": "step1"},
-        json={"model": gw.FIXED_API_MODEL_NAME, "messages": [{"role": "user", "content": "Krok automatu TTT-2"}]},
+        json={"model": gw.FIXED_API_MODEL_NAME, "messages": [{"role": "user", "content": "Automated TTT-2 step"}]},
     )
     assert resp.status_code == 200
     assert st.run_busy is True
 
-    # Weryfikacja, że _wait_for_quiet_gpu faktycznie wstrzymuje wątek przy run_busy=True (i switching=True)
+    # Verify that _wait_for_quiet_gpu blocks the worker when run_busy=True or switching=True.
     _make_engine_quiet(eng)
-    # Cofamy last_request_ts o 10s (< 900s timeoutu), żeby tylko run_busy blokowało _wait_for_quiet_gpu
+    # Backdate last_request_ts by 10 seconds, well within the 900-second timeout, to isolate run_busy.
     st.last_request_ts = time.time() - 10.0
     eng.last_reply_ts = time.time() - 10.0
 
@@ -483,21 +483,21 @@ def test_3_ttt2_busy_idle_contract_and_timeout(isolated_gateway, monkeypatch):
     t_wait = threading.Thread(target=lambda: (eng._wait_for_quiet_gpu(), unblocked.set()), daemon=True)
     t_wait.start()
     time.sleep(0.12)
-    assert not unblocked.is_set(), "_wait_for_quiet_gpu nie powinien przepuścić, gdy run_busy=True"
+    assert not unblocked.is_set(), "_wait_for_quiet_gpu must remain blocked while run_busy=True"
 
-    # Brak/błędny Bearer na POST /v1/rv/idle zwraca 401 i NIE zdejmuje blokady
+    # A missing or invalid Bearer token on POST /v1/rv/idle must return 401 and leave the worker blocked.
     r_unauth = client.post("/v1/rv/idle", headers={"Authorization": "Bearer wrong-key"})
     assert r_unauth.status_code == 401
     assert st.run_busy is True
 
-    # 2) Poprawny POST /v1/rv/idle z Bearerem zdejmuje run_busy i odblokowuje _wait_for_quiet_gpu
+    # 2) An authenticated POST /v1/rv/idle clears run_busy and unblocks _wait_for_quiet_gpu.
     r_idle = client.post("/v1/rv/idle", headers=auth_hdr)
     assert r_idle.status_code == 200
     assert r_idle.json() == {"status": "ok", "run_state": "idle"}
     assert st.run_busy is False
-    assert unblocked.wait(timeout=1.5), "_wait_for_quiet_gpu powinien się odblokować po POST /v1/rv/idle"
+    assert unblocked.wait(timeout=1.5), "_wait_for_quiet_gpu must unblock after POST /v1/rv/idle"
 
-    # 3) Awaryjny timeout run_busy_timeout_sec (900s) zdejmuje run_busy automatycznie
+    # 3) The 900-second run_busy_timeout_sec safeguard clears run_busy automatically.
     st.run_busy = True
     st.last_request_ts = time.time() - (st.run_busy_timeout_sec + 5)
     eng.last_reply_ts = time.time() - (st.run_busy_timeout_sec + 5)
@@ -506,7 +506,7 @@ def test_3_ttt2_busy_idle_contract_and_timeout(isolated_gateway, monkeypatch):
 
 
 # =====================================================================
-# SCENARIUSZ 4: KONTRAKT 503 SLEEPING i GET /v1/ttt/status
+# SCENARIO 4 — HTTP 503 SLEEPING AND GET /v1/ttt/status
 # =====================================================================
 def test_4_sleeping_503_contract_and_ttt_status(isolated_gateway, monkeypatch):
     st, _eng, _state_dir = isolated_gateway
@@ -514,13 +514,13 @@ def test_4_sleeping_503_contract_and_ttt_status(isolated_gateway, monkeypatch):
     client = TestClient(gw.app)
     headers = {"Authorization": "Bearer test-key-503"}
 
-    # Stan ready (sleeping = False)
+    # Ready state (sleeping = False)
     st.sleeping = False
     r_ready = client.get("/v1/ttt/status", headers=headers)
     assert r_ready.status_code == 200
     assert r_ready.json()["status"] == "ready"
 
-    # Stan sleeping (sleeping = True)
+    # Sleeping state (sleeping = True)
     st.sleeping = True
     r_sleep_status = client.get("/v1/ttt/status", headers=headers)
     assert r_sleep_status.status_code == 200
@@ -529,7 +529,7 @@ def test_4_sleeping_503_contract_and_ttt_status(isolated_gateway, monkeypatch):
     r_chat = client.post(
         "/v1/chat/completions",
         headers=headers,
-        json={"model": gw.FIXED_API_MODEL_NAME, "messages": [{"role": "user", "content": "Halo?"}]},
+        json={"model": gw.FIXED_API_MODEL_NAME, "messages": [{"role": "user", "content": "Hello?"}]},
     )
     assert r_chat.status_code == 503
     assert r_chat.headers.get("retry-after") == "30"
@@ -541,39 +541,39 @@ def test_4_sleeping_503_contract_and_ttt_status(isolated_gateway, monkeypatch):
 
 
 # =====================================================================
-# SCENARIUSZ 5: SPÓJNOŚĆ STARTU (active_variant.txt) i WALIDACJA RV_MODEL_ID
+# SCENARIO 5 — STARTUP CONSISTENCY (active_variant.txt) AND RV_MODEL_ID VALIDATION
 # =====================================================================
 def test_5_active_variant_persistence_and_model_id_validation(isolated_gateway, monkeypatch):
     st, eng, state_dir = isolated_gateway
     av_file = state_dir / "active_variant.txt"
 
-    # 1) Brak RV_MODEL_VARIANT i brak active_variant.txt -> domyślnie "itHead"
+    # 1) Default to itHead when both RV_MODEL_VARIANT and active_variant.txt are absent.
     monkeypatch.delenv("RV_MODEL_VARIANT", raising=False)
     monkeypatch.delenv("RV_MODEL_ID", raising=False)
     assert not av_file.exists()
     assert gw.resolve_initial_variant(state_dir) == "itHead"
 
-    # 2) Przełączenie na head10 zapisuje active_variant.txt, a ponowny wybór przy starcie odtwarza "head10"
+    # 2) Switching to head10 saves the selection in active_variant.txt for the next startup.
     eng.switch_model_variant("head10")
     assert av_file.exists()
     assert av_file.read_text(encoding="utf-8").strip() == "head10"
     assert gw.resolve_initial_variant(state_dir) == "head10"
 
-    # 3) Jawnie ustawione RV_MODEL_VARIANT ma wyższy priorytet niż active_variant.txt
+    # 3) An explicit RV_MODEL_VARIANT takes precedence over active_variant.txt.
     monkeypatch.setenv("RV_MODEL_VARIANT", "itHead")
     assert gw.resolve_initial_variant(state_dir) == "itHead"
 
-    # Powrót na itHead aktualizuje active_variant.txt z powrotem na "itHead"
+    # Switching back to itHead updates active_variant.txt accordingly.
     eng.switch_model_variant("itHead")
     assert av_file.read_text(encoding="utf-8").strip() == "itHead"
     monkeypatch.delenv("RV_MODEL_VARIANT", raising=False)
     assert gw.resolve_initial_variant(state_dir) == "itHead"
 
-    # Uszkodzony plik active_variant.txt bezpiecznie wraca do "itHead"
-    av_file.write_text("nieznany_wariant_xyz\n", encoding="utf-8")
+    # Fall back to itHead if active_variant.txt contains an unknown variant.
+    av_file.write_text("unknown_variant_xyz\n", encoding="utf-8")
     assert gw.resolve_initial_variant(state_dir) == "itHead"
 
-    # 4) Walidacja RV_MODEL_ID vs RV_MODEL_VARIANT (tylko dla DEFAULT_VARIANT, żeby nie blokować [m])
+    # 4) Validate RV_MODEL_ID against RV_MODEL_VARIANT only for DEFAULT_VARIANT so [m] still works.
     monkeypatch.setattr(gw, "DEFAULT_VARIANT", "itHead")
     monkeypatch.setenv("RV_MODEL_ID", "Presence-Beyond-Form/gemma-4-31B-rv-core40-head10-BNB-NF4")
     with pytest.raises(ValueError, match="head10"):
@@ -588,34 +588,34 @@ def test_5_active_variant_persistence_and_model_id_validation(isolated_gateway, 
     with pytest.raises(ValueError, match="itHead"):
         gw.resolve_model_id("head10")
 
-    # Spójna para RV_MODEL_ID + DEFAULT_VARIANT przechodzi bez błędu
+    # A matching RV_MODEL_ID and DEFAULT_VARIANT pair passes validation.
     monkeypatch.setattr(gw, "DEFAULT_VARIANT", "head10")
     monkeypatch.setenv("RV_MODEL_ID", "Presence-Beyond-Form/gemma-4-31B-rv-core40-head10-BNB-NF4")
     assert gw.resolve_model_id("head10") == "Presence-Beyond-Form/gemma-4-31B-rv-core40-head10-BNB-NF4"
 
 
 def test_5b_switch_model_variant_succeeds_with_rv_model_id_set_for_startup_variant(isolated_gateway, monkeypatch):
-    """Ustawiony RV_MODEL_ID dla wariantu startowego nie blokuje przełączenia [m] na drugi wariant,
-    a błędny RV_MODEL_ID przy powrocie przerywa switch_model_variant ZANIM zwolni VRAM."""
+    """Setting RV_MODEL_ID for the startup variant still allows [m] to switch to the other variant.
+    On return, an invalid RV_MODEL_ID must stop switch_model_variant before it frees VRAM."""
     st, eng, _state_dir = isolated_gateway
 
-    # Startowy wariant itHead ma jawnie ustawiony własny RV_MODEL_ID
+    # The startup variant itHead has an explicit RV_MODEL_ID.
     custom_ithead_id = "/custom/models/my-itHead-nf4"
     monkeypatch.setattr(gw, "DEFAULT_VARIANT", "itHead")
     monkeypatch.setenv("RV_MODEL_ID", custom_ithead_id)
     assert st.model_variant == "itHead"
 
-    # Przełączenie [m] na drugi wariant (head10) przechodzi gładko i używa konfiguracji head10 z MODEL_VARIANTS
+    # Switching to head10 with [m] uses the head10 configuration from MODEL_VARIANTS.
     eng.switch_model_variant("head10")
     assert st.model_variant == "head10"
     assert eng.model_id == gw.MODEL_VARIANTS["head10"]["hf_repo"]
 
-    # Powrót [m] na wariant startowy (itHead) również działa i używa custom_ithead_id
+    # Switching back to itHead with [m] restores custom_ithead_id.
     eng.switch_model_variant("itHead")
     assert st.model_variant == "itHead"
     assert eng.model_id == custom_ithead_id
 
-    # Gdyby przełączenie na DEFAULT_VARIANT napotkało sprzeczny RV_MODEL_ID, rzuca ValueError PRZED zwolnieniem modelu z VRAM
+    # A conflicting RV_MODEL_ID must raise ValueError before the engine unloads the current model from VRAM.
     eng.switch_model_variant("head10")
     prev_model_obj = eng.model
     prev_epoch = eng.variant_epoch
