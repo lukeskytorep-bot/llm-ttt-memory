@@ -40,13 +40,21 @@ from typing import Any, Dict, List, Optional, Tuple
 # =====================================================================
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-BASE_DIR = Path("/workspace-global") if Path("/workspace-global").exists() else Path("/workspace")
+_DEFAULT_BASE_DIR = (
+    Path("/workspace-global")
+    if Path("/workspace-global").exists()
+    else (Path("/workspace") if Path("/workspace").exists() else Path.cwd())
+)
+BASE_DIR = Path(os.environ.get("RV_BASE_DIR", str(_DEFAULT_BASE_DIR)))
 os.environ.setdefault("HF_HOME", str(BASE_DIR / "huggingface"))
 os.environ.setdefault("HF_HUB_CACHE", str(BASE_DIR / "huggingface" / "hub"))
 
 GATEWAY_DIR = BASE_DIR / "rv_ttt_gateway"
-STATE_DIR = GATEWAY_DIR / "state"
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+STATE_DIR = Path(os.environ.get("RV_STATE_DIR", str(GATEWAY_DIR / "state")))
+try:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 HF_TOKEN_FILE = BASE_DIR / ".hf_token"
 
 MODEL_VARIANTS = {
@@ -63,19 +71,63 @@ MODEL_VARIANTS = {
         "adapter_file": "ttt_hybrid_head10.pt",
     },
 }
-DEFAULT_VARIANT = os.environ.get("RV_MODEL_VARIANT", "itHead")
-if DEFAULT_VARIANT not in MODEL_VARIANTS:
-    DEFAULT_VARIANT = "itHead"
+
+
+def active_variant_file(state_dir: Optional[Path] = None) -> Path:
+    return (state_dir if state_dir is not None else STATE_DIR) / "active_variant.txt"
+
+
+def resolve_initial_variant(state_dir: Optional[Path] = None) -> str:
+    env_var = os.environ.get("RV_MODEL_VARIANT", "").strip()
+    if env_var:
+        if env_var in MODEL_VARIANTS:
+            return env_var
+        return "itHead"
+    av_path = active_variant_file(state_dir)
+    if av_path.exists():
+        try:
+            saved = av_path.read_text(encoding="utf-8").strip()
+            if saved in MODEL_VARIANTS:
+                return saved
+        except Exception as e:
+            print(f"[STATE] Warning while reading {av_path.name}: {e}", flush=True)
+    return "itHead"
+
+
+def validate_model_id_variant(model_id: str, variant: str) -> None:
+    mid_low = model_id.strip().lower()
+    if not mid_low:
+        return
+    if variant == "itHead" and "head10" in mid_low:
+        raise ValueError(
+            f"Conflicting configuration: RV_MODEL_ID={model_id!r} points to 'head10', "
+            f"while the active variant is {variant!r}."
+        )
+    if variant == "head10" and ("ithead" in mid_low or "it_head" in mid_low or "it-head" in mid_low or "gemma4-rv-nf4" in mid_low):
+        raise ValueError(
+            f"Conflicting configuration: RV_MODEL_ID={model_id!r} points to 'itHead', "
+            f"while the active variant is {variant!r}."
+        )
+
+
+DEFAULT_VARIANT = resolve_initial_variant()
 FIXED_API_MODEL_NAME = "gemma-4-31B-rv-core40-ttt"
 
+
 def resolve_model_id(variant: str) -> str:
+    if variant not in MODEL_VARIANTS:
+        raise ValueError(f"Unknown model variant: {variant!r}")
     env_override = os.environ.get("RV_MODEL_ID", "").strip()
     if env_override and variant == DEFAULT_VARIANT:
+        validate_model_id_variant(env_override, variant)
         return env_override
     cfg = MODEL_VARIANTS[variant]
     return str(cfg["local_dir"]) if (cfg["local_dir"] / "config.json").exists() else cfg["hf_repo"]
+
+
 EXTERNAL_PORT = int(os.environ.get("RV_PORT", "8000"))
 REQUIRED_API_KEY = os.environ.get("RV_API_KEY", "").strip()
+
 
 def _has_mod(mod: str) -> bool:
     try:
@@ -84,7 +136,14 @@ def _has_mod(mod: str) -> bool:
     except ImportError:
         return False
 
+
+def _skip_dep_check() -> bool:
+    return os.environ.get("RV_SKIP_DEP_CHECK", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def ensure_deps():
+    if _skip_dep_check():
+        return
     pkgs = [
         ("safetensors", "safetensors"),
         ("transformers", "transformers"),
@@ -100,32 +159,134 @@ def ensure_deps():
         print(f"[ENV] Installing missing packages (--no-cache-dir): {', '.join(missing)}", flush=True)
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-U", *missing])
 
+
 ensure_deps()
 
 # Clean up corrupted kernels cache
-hub_dir = Path(os.environ["HF_HUB_CACHE"])
-if hub_dir.exists():
-    for kd in hub_dir.glob("kernels--*"):
-        shutil.rmtree(kd, ignore_errors=True)
+if not _skip_dep_check():
+    hub_dir = Path(os.environ["HF_HUB_CACHE"])
+    if hub_dir.exists():
+        for kd in hub_dir.glob("kernels--*"):
+            shutil.rmtree(kd, ignore_errors=True)
 
-import torch
-import torch.nn.functional as F
-import safetensors
-import safetensors.torch
+import types as _types
+
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:
+    if not _skip_dep_check():
+        raise
+
+    class _CudaStub:
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+        @staticmethod
+        def empty_cache() -> None:
+            pass
+
+        @staticmethod
+        def memory_allocated() -> int:
+            return 0
+
+    class _NoGradCtx:
+        def __call__(self, fn):
+            return fn
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    torch = _types.SimpleNamespace(  # type: ignore[assignment]
+        float64="F64",
+        float32="F32",
+        float16="F16",
+        bfloat16="BF16",
+        int64="I64",
+        int32="I32",
+        int16="I16",
+        int8="I8",
+        uint8="U8",
+        bool="BOOL",
+        long="I64",
+        Tensor=Any,
+        LongTensor=Any,
+        FloatTensor=Any,
+        cuda=_CudaStub(),
+        no_grad=lambda: _NoGradCtx(),
+        inference_mode=lambda: _NoGradCtx(),
+        save=lambda obj, fp: Path(fp).write_bytes(json.dumps(obj, default=str).encode("utf-8")),
+        load=lambda fp, **kw: json.loads(Path(fp).read_bytes().decode("utf-8")),
+    )
+    F = _types.SimpleNamespace()  # type: ignore[assignment]
+
+try:
+    import safetensors
+    import safetensors.torch
+except ImportError:
+    if not _skip_dep_check():
+        raise
+    safetensors = _types.SimpleNamespace(torch=_types.SimpleNamespace())  # type: ignore[assignment]
+
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from huggingface_hub import hf_hub_download, snapshot_download
-from transformers import (
-    AutoModelForCausalLM,
-    AutoModelForImageTextToText,
-    AutoProcessor,
-    AutoTokenizer,
-    TextIteratorStreamer,
-)
-from transformers.generation.logits_process import LogitsProcessor, LogitsProcessorList
-from transformers.generation.stopping_criteria import StoppingCriteria, StoppingCriteriaList
-from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+
+try:
+    from huggingface_hub import hf_hub_download, snapshot_download
+except ImportError:
+    if not _skip_dep_check():
+        raise
+    hf_hub_download = None  # type: ignore[assignment]
+    snapshot_download = None  # type: ignore[assignment]
+
+try:
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+        AutoProcessor,
+        AutoTokenizer,
+        TextIteratorStreamer,
+    )
+    from transformers.generation.logits_process import LogitsProcessor, LogitsProcessorList
+    from transformers.generation.stopping_criteria import StoppingCriteria, StoppingCriteriaList
+except ImportError:
+    if not _skip_dep_check():
+        raise
+    AutoModelForCausalLM = None  # type: ignore[assignment]
+    AutoModelForImageTextToText = None  # type: ignore[assignment]
+    AutoProcessor = None  # type: ignore[assignment]
+    AutoTokenizer = None  # type: ignore[assignment]
+    TextIteratorStreamer = None  # type: ignore[assignment]
+
+    class LogitsProcessor:  # type: ignore[no-redef]
+        pass
+
+    class LogitsProcessorList(list):  # type: ignore[no-redef]
+        pass
+
+    class StoppingCriteria:  # type: ignore[no-redef]
+        pass
+
+    class StoppingCriteriaList(list):  # type: ignore[no-redef]
+        pass
+
+try:
+    from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+except ImportError:
+    if not _skip_dep_check():
+        raise
+    LoraConfig = None  # type: ignore[assignment]
+    get_peft_model = None  # type: ignore[assignment]
+    get_peft_model_state_dict = lambda model, adapter_name="ttt_hybrid": {}  # type: ignore[assignment]
+    set_peft_model_state_dict = lambda model, sd, adapter_name="ttt_hybrid": None  # type: ignore[assignment]
 
 # =====================================================================
 # 2. FULL NoMmapSafeOpen CONTRACT (SIGBUS-safe on geesefs)
@@ -372,6 +533,77 @@ STOPWORDS = {
     "during", "between", "through", "without", "assistant", "user", "model", "session", "protocol", "note",
 }
 
+_OPEN_THOUGHT = "<|channel>thought"
+_CLOSE_THOUGHT = "<channel|>"
+
+
+def _turn_tokens(tokenizer):
+    tokens = {"<|turn|>", "<end_of_turn>", "<start_of_turn>", "<eos>", "<bos>", "<pad>"}
+    eos = getattr(tokenizer, "eos_token", None)
+    if eos and eos not in ("<|channel>", _OPEN_THOUGHT, _CLOSE_THOUGHT):
+        tokens.add(eos)
+    return sorted(tokens, key=len, reverse=True)
+
+
+def _strip_special_turn_tokens(text, tokenizer=None):
+    for token in _turn_tokens(tokenizer):
+        text = text.replace(token, "")
+    return text
+
+
+class _ThoughtStreamSplitter:
+    """Hold only a possible marker prefix between calls, never the entire response."""
+    def __init__(self, tokenizer=None):
+        self.tokens = [_OPEN_THOUGHT, _CLOSE_THOUGHT, *_turn_tokens(tokenizer)]
+        self.initials = {t[0] for t in self.tokens}
+        self.tail = ""
+        self.inside = False
+        self.leading = True
+
+    def feed(self, piece, final=False):
+        data = self.tail + piece
+        self.tail = ""
+        i = 0
+        start = 0
+        while i < len(data):
+            if data[i] not in self.initials:
+                i += 1
+                continue
+            marker = next((t for t in self.tokens if data.startswith(t, i)), None)
+            partial = not marker and any(t.startswith(data[i:]) for t in self.tokens
+                                         if len(data) - i < len(t))
+            if not marker and not partial:
+                i += 1
+                continue
+            yield from self._emit(data[start:i])
+            if partial:
+                if final:
+                    yield from self._emit(data[i:])
+                else:
+                    self.tail = data[i:]
+                return
+            if marker in (_OPEN_THOUGHT, _CLOSE_THOUGHT):
+                self.inside = marker == _OPEN_THOUGHT
+                self.leading = True
+            i += len(marker)
+            start = i
+        yield from self._emit(data[start:])
+
+    def _emit(self, text):
+        if self.leading:
+            text = text.lstrip()
+        if text:
+            self.leading = False
+            yield ("reasoning_content" if self.inside else "content"), text
+
+
+def _split_thought_and_content(raw_text, tokenizer=None):
+    parts = {"content": [], "reasoning_content": []}
+    for key, text in _ThoughtStreamSplitter(tokenizer).feed(raw_text, final=True):
+        parts[key].append(text)
+    return "".join(parts["reasoning_content"]).strip(), _strip_special_turn_tokens("".join(parts["content"]), tokenizer).strip()
+
+
 THOUGHT_RE = re.compile(r"<\|channel>thought.*?<channel\|>\s*", re.DOTALL)
 
 
@@ -416,7 +648,8 @@ class RVTTTEngine:
         self.state = state
         self.gpu_lock = threading.Lock()
         self.live_waiting: int = 0
-        self.learn_queue: "queue.Queue[Tuple[str, str, str]]" = queue.Queue()
+        self.variant_epoch: int = 0
+        self.learn_queue: "queue.Queue[Any]" = queue.Queue()
         self.ledger_path = STATE_DIR / "ledger.json"
         self.journal_path = STATE_DIR / "journal.md"
         self.memory_md_path = STATE_DIR / "lora_memory_now.md"
@@ -456,6 +689,34 @@ class RVTTTEngine:
         self.journal_path = STATE_DIR / f"journal_{variant}.md"
         self.memory_md_path = STATE_DIR / f"lora_memory_now_{variant}.md"
 
+    def _persist_active_variant(self, variant: str):
+        av_path = active_variant_file(STATE_DIR)
+        av_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_copy_save_bytes(av_path, lambda fp: fp.write_text(f"{variant}\n", encoding="utf-8"))
+
+    def _drain_learn_queue(self, prev_variant: str) -> int:
+        dropped = 0
+        sentinel_seen = False
+        while True:
+            try:
+                item = self.learn_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                sentinel_seen = True
+                continue
+            dropped += 1
+        if sentinel_seen:
+            self.learn_queue.put(None)
+        if dropped > 0:
+            print(
+                f"[SWITCH] Drained learn_queue: discarded {dropped} stale item(s) from variant {prev_variant}.",
+                flush=True,
+            )
+        else:
+            print(f"[SWITCH] learn_queue clean (discarded 0 items from {prev_variant}).", flush=True)
+        return dropped
+
     def switch_model_variant(self, target_variant: str):
         if target_variant not in MODEL_VARIANTS:
             print(f"[ERROR] Unknown variant: {target_variant}", flush=True)
@@ -463,10 +724,14 @@ class RVTTTEngine:
         if target_variant == self.state.model_variant:
             print(f"[INFO] Model {target_variant} is already loaded.", flush=True)
             return
-        print(f"\n[SWITCH] {self.state.model_variant} -> {target_variant} (saving weights + full reload)...", flush=True)
+        resolve_model_id(target_variant)
+        prev_variant = self.state.model_variant
+        print(f"\n[SWITCH] {prev_variant} -> {target_variant} (saving weights + full reload)...", flush=True)
         self.state.switching = True
+        self.variant_epoch += 1
         try:
             with self.gpu_lock:
+                self._drain_learn_queue(prev_variant)
                 try:
                     self.save_state_unlocked()
                 except Exception as e:
@@ -492,9 +757,10 @@ class RVTTTEngine:
                 self._cache_control_baseline()
                 self._load_persisted_state()
                 self.write_memory_snapshot_unlocked()
+                self._persist_active_variant(target_variant)
                 print(
                     f"[SWITCH OK] Active: {target_variant} ({MODEL_VARIANTS[target_variant]['label']}) | "
-                    f"Weights: {self.adapter_path.name} | Fixed API name: {FIXED_API_MODEL_NAME}",
+                    f"Weights: {self.adapter_path.name} | Epoch: {self.variant_epoch} | Fixed API name: {FIXED_API_MODEL_NAME}",
                     flush=True,
                 )
         finally:
@@ -779,11 +1045,6 @@ class RVTTTEngine:
         )
         return gen_kw, proc
 
-    def _clean_output(self, text: str) -> str:
-        if not self.state.enable_thinking:
-            text = THOUGHT_RE.sub("", text)
-        return text.replace("<|turn|>", "").strip()
-
     def _extract_last_user_msg(self, messages: List[Dict[str, Any]]) -> str:
         for m in reversed(messages):
             if m.get("role") == "user":
@@ -875,7 +1136,8 @@ class RVTTTEngine:
         allow_learn: Optional[bool] = None,
         activity_tag: str = "",
     ) -> Dict[str, Any]:
-        prompt = self.render_prompt(messages, enable_thinking=self.state.enable_thinking)
+        thinking = self.state.enable_thinking
+        prompt = self.render_prompt(messages, enable_thinking=thinking)
         enc_cpu, in_len, limit_msg = self._check_input_limit_cpu(prompt)
         if limit_msg is not None:
             return {"text": limit_msg, "prompt_tokens": in_len, "completion_tokens": 0}
@@ -893,14 +1155,19 @@ class RVTTTEngine:
         used_scale = 0.0
         vram_gb = 0.0
         oom_msg: Optional[str] = None
-        reply = ""
+        reasoning = reply = ""
         n_out = 0
         dt = 1e-4
+
+        gen_variant = self.state.model_variant
+        gen_epoch = self.variant_epoch
 
         self.live_waiting += 1
         try:
             with self.gpu_lock:
                 try:
+                    gen_variant = self.state.model_variant
+                    gen_epoch = self.variant_epoch
                     enc = {k: v.to("cuda") for k, v in enc_cpu.items()}
                     enc_cpu = None
                     self.model.eval()
@@ -924,7 +1191,9 @@ class RVTTTEngine:
                     vram_gb = torch.cuda.memory_allocated() / (1024 ** 3)
                     new_ids = out[0][in_len:].detach().cpu()
                     n_out = int(new_ids.shape[0])
-                    reply = self._clean_output(self.tokenizer.decode(new_ids, skip_special_tokens=True))
+                    reasoning, reply = _split_thought_and_content(
+                        self.tokenizer.decode(new_ids, skip_special_tokens=False), self.tokenizer
+                    )
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
                     if not self._is_oom_error(e):
                         raise
@@ -960,9 +1229,16 @@ class RVTTTEngine:
         if should_learn and mode != "BASELINE":
             u_txt = self._extract_last_user_msg(messages)
             if u_txt and reply:
-                self.learn_queue.put((u_txt, reply, activity_tag))
+                if (not self.state.switching) and gen_variant == self.state.model_variant and gen_epoch == self.variant_epoch:
+                    self.learn_queue.put((u_txt, reply, activity_tag, gen_variant, gen_epoch))
+                else:
+                    print(
+                        f"[TTT BG] Skipped item from another variant while queueing "
+                        f"(item={gen_variant}@ep{gen_epoch}, active={self.state.model_variant}@ep{self.variant_epoch}).",
+                        flush=True,
+                    )
 
-        return {"text": reply, "prompt_tokens": in_len, "completion_tokens": n_out}
+        return {"text": reply, "reasoning": reasoning if thinking else "", "prompt_tokens": in_len, "completion_tokens": n_out}
 
     def generate_chat_stream(
         self,
@@ -972,7 +1248,8 @@ class RVTTTEngine:
         allow_learn: Optional[bool] = None,
         activity_tag: str = "",
     ):
-        prompt = self.render_prompt(messages, enable_thinking=self.state.enable_thinking)
+        thinking = self.state.enable_thinking
+        prompt = self.render_prompt(messages, enable_thinking=thinking)
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
@@ -996,11 +1273,18 @@ class RVTTTEngine:
         gen_kw, proc = self._build_gen_kwargs(max_tokens)
         gen_kw["stopping_criteria"] = StoppingCriteriaList([_CancelStoppingCriteria(cancel_event)])
         mode = self.state.mode
-        streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=5.0)
+        streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=False, timeout=5.0)
         gen_kw["streamer"] = streamer
         err_box: List[Optional[str]] = [None]
         oom_box: List[Optional[str]] = [None]
-        stats: Dict[str, Any] = {"dt": 0.0, "scale": 0.0, "in_len": in_len, "vram_gb": 0.0}
+        stats: Dict[str, Any] = {
+            "dt": 0.0,
+            "scale": 0.0,
+            "in_len": in_len,
+            "vram_gb": 0.0,
+            "variant": self.state.model_variant,
+            "epoch": self.variant_epoch,
+        }
         enc_holder: List[Optional[Dict[str, torch.Tensor]]] = [enc_cpu]
 
         def _run_gen():
@@ -1017,6 +1301,8 @@ class RVTTTEngine:
                             print("[STREAM CANCELLED] Client disconnected while queued for GPU — skipped.", flush=True)
                             streamer.end()
                             return
+                        stats["variant"] = self.state.model_variant
+                        stats["epoch"] = self.variant_epoch
                         enc = {k: v.to("cuda") for k, v in enc_holder[0].items()}
                         enc_holder[0] = None
                         self.model.eval()
@@ -1080,6 +1366,20 @@ class RVTTTEngine:
 
         finished_ok = False
         chunks_acc = []
+        splitter = _ThoughtStreamSplitter(self.tokenizer)
+
+        def emit_parts(piece, final=False):
+            for key, fragment in splitter.feed(piece, final):
+                if key == "content":
+                    chunks_acc.append(fragment)
+                elif not thinking:
+                    continue
+                payload = {
+                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                    "choices": [{"index": 0, "delta": {key: fragment}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
         try:
             init_payload = {
                 "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
@@ -1101,16 +1401,8 @@ class RVTTTEngine:
                     continue
                 except StopIteration:
                     break
-                piece = piece.replace("<|turn|>", "")
-                if not piece:
-                    continue
-                chunks_acc.append(piece)
-                payload = {
-                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
-                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
-                }
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
+                yield from emit_parts(piece)
+            yield from emit_parts("", final=True)
             t.join()
             if oom_box[0] is not None:
                 prefix = "\n\n" if chunks_acc else ""
@@ -1136,7 +1428,7 @@ class RVTTTEngine:
         if oom_box[0] is not None or err_box[0] is not None or cancel_event.is_set():
             return
 
-        full_reply = self._clean_output("".join(chunks_acc))
+        full_reply = "".join(chunks_acc).strip()
         n_out = len(proc.temps_log)
         avg_t = sum(proc.temps_log) / max(1, n_out)
         tps = n_out / max(1e-4, stats["dt"])
@@ -1151,7 +1443,16 @@ class RVTTTEngine:
         if should_learn and mode != "BASELINE":
             u_txt = self._extract_last_user_msg(messages)
             if u_txt and full_reply:
-                self.learn_queue.put((u_txt, full_reply, activity_tag))
+                gen_variant = stats["variant"]
+                gen_epoch = stats["epoch"]
+                if (not self.state.switching) and gen_variant == self.state.model_variant and gen_epoch == self.variant_epoch:
+                    self.learn_queue.put((u_txt, full_reply, activity_tag, gen_variant, gen_epoch))
+                else:
+                    print(
+                        f"[TTT BG] Skipped item from another variant while queueing "
+                        f"(item={gen_variant}@ep{gen_epoch}, active={self.state.model_variant}@ep{self.variant_epoch}).",
+                        flush=True,
+                    )
 
     # -----------------------------------------------------------------
     # FAST DISTILLER (1 PASS PER USER+AI EXCHANGE, ~5-7s) + CD BURN
@@ -1177,6 +1478,10 @@ class RVTTTEngine:
         return {t for t in toks if t not in STOPWORDS}
 
     def _distill_exchange_unlocked(self, user_txt: str, asst_txt: str) -> List[Dict[str, Any]]:
+        asst_txt = THOUGHT_RE.sub("", asst_txt or "")
+        asst_txt = re.sub(r"<\|channel>thought.*", "", asst_txt, flags=re.DOTALL).strip()
+        if not asst_txt:
+            return []
         prompt = (
             "Analyze this conversation exchange (USER + ASSISTANT) for lasting memory value.\n"
             "Classify strictly as:\n"
@@ -1535,9 +1840,45 @@ class RVTTTEngine:
             busy_live = getattr(self, "live_waiting", 0) > 0
             recent_io = (now - max(self.state.last_request_ts, getattr(self, "last_reply_ts", 0.0))) < 6.0
             in_auto_run = self._is_run_busy_effective()
-            if not busy_live and not recent_io and not in_auto_run:
+            is_switching = bool(getattr(self.state, "switching", False))
+            if not busy_live and not recent_io and not in_auto_run and not is_switching:
                 return
             time.sleep(0.5)
+
+    @staticmethod
+    def _unpack_learn_item(item: Any) -> Tuple[str, str, str, Optional[str], Optional[int]]:
+        if isinstance(item, dict):
+            u_txt = str(item.get("u_txt") or item.get("user") or "")
+            a_txt = str(item.get("reply") or item.get("assistant") or "")
+            act_tag = str(item.get("activity_tag") or "")
+            it_var = item.get("variant")
+            it_ep = item.get("epoch")
+            return u_txt, a_txt, act_tag, (str(it_var) if it_var is not None else None), (int(it_ep) if it_ep is not None else None)
+        if isinstance(item, (tuple, list)):
+            if len(item) >= 5:
+                it_var = str(item[3]) if item[3] is not None else None
+                it_ep = int(item[4]) if item[4] is not None else None
+                return str(item[0]), str(item[1]), str(item[2]), it_var, it_ep
+            if len(item) == 4:
+                it_var = str(item[3]) if item[3] is not None else None
+                return str(item[0]), str(item[1]), str(item[2]), it_var, None
+            if len(item) == 3:
+                return str(item[0]), str(item[1]), str(item[2]), None, None
+            if len(item) >= 2:
+                return str(item[0]), str(item[1]), "", None, None
+        return "", "", "", None, None
+
+    def _check_learn_item_valid(self, item_variant: Optional[str], item_epoch: Optional[int], stage: str = "") -> bool:
+        if self.state.switching or item_variant != self.state.model_variant or item_epoch != self.variant_epoch:
+            stage_sfx = f" [{stage}]" if stage else ""
+            print(
+                f"[TTT BG] Skipped item from another variant{stage_sfx} "
+                f"(item={item_variant}@ep{item_epoch}, active={self.state.model_variant}@ep{self.variant_epoch}, "
+                f"switching={self.state.switching}).",
+                flush=True,
+            )
+            return False
+        return True
 
     def _background_learn_loop(self):
         while True:
@@ -1561,51 +1902,89 @@ class RVTTTEngine:
                     continue
 
                 self.is_learning = True
-                all_added = []
+                all_added: List[Dict[str, Any]] = []
+                batch_variant: Optional[str] = None
+                batch_epoch: Optional[int] = None
                 total_dt_d = 0.0
                 last_tag_prefix = ""
 
                 for item in batch_items:
-                    if len(item) == 3:
-                        u_txt, a_txt, act_tag = item
-                    else:
-                        u_txt, a_txt, act_tag = item[0], item[1], ""
+                    u_txt, a_txt, act_tag, item_variant, item_epoch = self._unpack_learn_item(item)
+                    if not self._check_learn_item_valid(item_variant, item_epoch, stage="before Distiller"):
+                        continue
+
                     tag_prefix = f"[{act_tag}] " if act_tag else ""
-                    last_tag_prefix = tag_prefix or last_tag_prefix
                     self._wait_for_quiet_gpu()
+                    if not self._check_learn_item_valid(item_variant, item_epoch, stage="before Distiller"):
+                        continue
+
                     t0 = time.time()
+                    aborted_in_lock = False
+                    pairs: List[Dict[str, Any]] = []
                     with self.gpu_lock:
-                        pairs = self._distill_exchange_unlocked(u_txt, a_txt)
+                        if not self._check_learn_item_valid(item_variant, item_epoch, stage="Distiller"):
+                            aborted_in_lock = True
+                        else:
+                            pairs = self._distill_exchange_unlocked(u_txt, a_txt)
+                    if aborted_in_lock:
+                        all_added.clear()
+                        continue
+
                     dt_d = round(time.time() - t0, 2)
                     total_dt_d += dt_d
+
                     if not pairs:
-                        print(f"[TTT BG] Distiller ({dt_d}s): JUNK — skipped.", flush=True)
-                        u_snip = u_txt.replace("\n", " ")[:120]
-                        self.append_journal(f"{tag_prefix}REJECTED (JUNK)", f"- **Distiller time:** `{dt_d}s`\n- **User snippet:** `{u_snip}`")
+                        with self.gpu_lock:
+                            if not self._check_learn_item_valid(item_variant, item_epoch, stage="append_journal JUNK"):
+                                all_added.clear()
+                                continue
+                            print(f"[TTT BG] Distiller ({dt_d}s): JUNK — skipped.", flush=True)
+                            u_snip = u_txt.replace("\n", " ")[:120]
+                            self.append_journal(
+                                f"{tag_prefix}REJECTED (JUNK)",
+                                f"- **Distiller time:** `{dt_d}s`\n- **User snippet:** `{u_snip}`",
+                            )
                         continue
-                    added = self._add_with_repetition_boost(pairs)
-                    all_added.extend(added)
+
+                    with self.gpu_lock:
+                        if not self._check_learn_item_valid(item_variant, item_epoch, stage="_add_with_repetition_boost"):
+                            all_added.clear()
+                            continue
+                        if batch_variant is not None and (batch_variant != item_variant or batch_epoch != item_epoch):
+                            all_added.clear()
+                        batch_variant = item_variant
+                        batch_epoch = item_epoch
+                        last_tag_prefix = tag_prefix or last_tag_prefix
+                        added = self._add_with_repetition_boost(pairs)
+                        all_added.extend(added)
 
                 if not all_added:
                     continue
 
-                self.state.new_entries_since_sleep += len(all_added)
                 self._wait_for_quiet_gpu()
+                if not self._check_learn_item_valid(batch_variant, batch_epoch, stage="before _burn_cd_unlocked"):
+                    continue
+
+                res = None
                 with self.gpu_lock:
+                    if not self._check_learn_item_valid(batch_variant, batch_epoch, stage="_burn_cd_unlocked"):
+                        continue
+                    self.state.new_entries_since_sleep += len(all_added)
                     res = self._burn_cd_unlocked(all_added, max_steps=4, lr=ONLINE_LR, reset_before=False)
-                print(
-                    f"[TTT BG] Distiller={round(total_dt_d, 2)}s | Burned {len(all_added)} entry(ies) in {res['sec']}s "
-                    f"(loss {res['loss']}, KL={res['kl']}, P99={res.get('p99_kl', 0)}, retry={res.get('retried', False)}, rollback={res['rolled_back']})",
-                    flush=True,
-                )
-                j_lines = [
-                    f"- **Distiller:** `{round(total_dt_d, 2)}s` | **CD Burn:** `{res['sec']}s` | **Loss:** `{res['loss']}` | **KL:** `{res['kl']}` | **Rollback:** `{res['rolled_back']}`",
-                ]
-                for e in all_added:
-                    j_lines.append(f"- **`{e['id']}` [{e['kind']}, w={e['weight']}, rep={e['repeats']}]**")
-                    j_lines.append(f"  - **Q:** {e['q']}")
-                    j_lines.append(f"  - **A:** {e['a']}")
-                self.append_journal(f"{last_tag_prefix}SAVED TO MEMORY ({len(all_added)} entry/ies)", "\n".join(j_lines))
+                    print(
+                        f"[TTT BG] Distiller={round(total_dt_d, 2)}s | Burned {len(all_added)} entry(ies) in {res['sec']}s "
+                        f"(loss {res['loss']}, KL={res['kl']}, P99={res.get('p99_kl', 0)}, retry={res.get('retried', False)}, rollback={res['rolled_back']})",
+                        flush=True,
+                    )
+                    if self._check_learn_item_valid(batch_variant, batch_epoch, stage="append_journal"):
+                        j_lines = [
+                            f"- **Distiller:** `{round(total_dt_d, 2)}s` | **CD Burn:** `{res['sec']}s` | **Loss:** `{res['loss']}` | **KL:** `{res['kl']}` | **Rollback:** `{res['rolled_back']}`",
+                        ]
+                        for e in all_added:
+                            j_lines.append(f"- **`{e['id']}` [{e['kind']}, w={e['weight']}, rep={e['repeats']}]**")
+                            j_lines.append(f"  - **Q:** {e['q']}")
+                            j_lines.append(f"  - **A:** {e['a']}")
+                        self.append_journal(f"{last_tag_prefix}SAVED TO MEMORY ({len(all_added)} entry/ies)", "\n".join(j_lines))
             except Exception as e:
                 print(f"[TTT BG ERROR] {e}", flush=True)
             finally:
@@ -1699,6 +2078,26 @@ class RVTTTEngine:
             )
         return "\n".join(lines)
 
+    @staticmethod
+    def _try_repair_json_syntax(chunk: str) -> str:
+        """Mechanically fixes safe JSON syntax typos (trailing commas, missing commas, missing closing ']')."""
+        s = chunk
+        # 1. Trailing commas before ']' or '}'
+        s = re.sub(r",(\s*[}\]])", r"\1", s)
+        # 2. Missing commas between adjacent lists / objects / newline-separated strings
+        s = re.sub(r"\](\s*\n?\s*)\[", r"],\1[", s)
+        s = re.sub(r"\}(\s*\n?\s*)\{", r"},\1{", s)
+        s = re.sub(r"\"(\s*\n\s*)\"", r"\",\1\"", s)
+        # 3. Missing closing ']' before final '}' (when off by 1-2 brackets)
+        diff = s.count("[") - s.count("]")
+        if 1 <= diff <= 2:
+            last_brace = s.rfind("}")
+            if last_brace != -1:
+                s = s[:last_brace] + ("]" * diff) + s[last_brace:]
+        # Clean up any trailing comma introduced after repair
+        s = re.sub(r",(\s*[}\]])", r"\1", s)
+        return s
+
     def _call_json_with_repair(
         self,
         base_prompt: str,
@@ -1728,27 +2127,41 @@ class RVTTTEngine:
                     fix_hint = "Return ONLY the raw JSON object starting with '{' and ending with '}', with no comments or markdown."
             else:
                 chunk = m.group(0)
+                data = None
+                auto_repaired = False
                 try:
                     data = json.loads(chunk)
+                except json.JSONDecodeError as e:
+                    repaired = self._try_repair_json_syntax(chunk)
+                    if repaired != chunk:
+                        try:
+                            data = json.loads(repaired)
+                            auto_repaired = True
+                        except json.JSONDecodeError:
+                            data = None
+                    if data is None:
+                        lines = chunk.splitlines()
+                        bad_line = lines[e.lineno - 1] if 1 <= e.lineno <= len(lines) else ""
+                        err_msg = f"JSON syntax error: {e.msg} at line {e.lineno}, column {e.colno} (snippet: {bad_line!r})."
+                        fix_hint = (
+                            "Check for missing commas between fields, unclosed quotes \"...\", "
+                            "and unescaped quotes inside strings (use ' or \\\" inside). "
+                            "Return the entire corrected JSON object from scratch."
+                        )
+
+                if data is not None:
                     if not isinstance(data, dict):
                         err_msg = f"Expected a JSON object (dict), got {type(data).__name__}."
                         fix_hint = "Return a single JSON object inside { ... }."
                     else:
                         ok, v_err, v_fix = validator_fn(data)
                         if ok:
-                            if attempt > 1:
+                            if auto_repaired:
+                                print(f"  [JSON AUTO-REPAIR - {label}] Fixed JSON syntax error without AI retry.", flush=True)
+                            elif attempt > 1:
                                 print(f"  [REPAIR OK - {label}] Fixed on attempt {attempt}.", flush=True)
                             return data, None, False
                         err_msg, fix_hint = v_err, v_fix
-                except json.JSONDecodeError as e:
-                    lines = chunk.splitlines()
-                    bad_line = lines[e.lineno - 1] if 1 <= e.lineno <= len(lines) else ""
-                    err_msg = f"JSON syntax error: {e.msg} at line {e.lineno}, column {e.colno} (snippet: {bad_line!r})."
-                    fix_hint = (
-                        "Check for missing commas between fields, unclosed quotes \"...\", "
-                        "and unescaped quotes inside strings (use ' or \\\" inside). "
-                        "Return the entire corrected JSON object from scratch."
-                    )
 
             last_err = err_msg
             print(f"  [SAFEGUARD - {label}] Attempt {attempt} failed: {err_msg}", flush=True)
@@ -2044,6 +2457,8 @@ class RVTTTEngine:
             self.state.sleeping = True
 
         tag = "AUTO-SLEEP" if is_auto else "SLEEP"
+        sleep_variant = self.state.model_variant
+        sleep_epoch = self.variant_epoch
         print(f"\n[{tag}] Starting 4-stage consolidation ({len(active_start)} active entries)...", flush=True)
         t0 = time.time()
         work_ledger = copy.deepcopy(self.ledger)
@@ -2090,12 +2505,17 @@ class RVTTTEngine:
             )
 
             def _v1(d):
+                errors, fixes = [], []
                 if "superseded" not in d or "evict" not in d:
-                    return False, "Missing 'superseded' or 'evict' keys.", "Include both keys as lists of strings."
+                    errors.append("Missing 'superseded' or 'evict' keys.")
+                    fixes.append("Include both keys as lists of strings.")
                 all_ids = (d.get("superseded") or []) + (d.get("evict") or []) + (d.get("archive") or [])
                 bad = [str(x) for x in all_ids if str(x) not in valid1]
                 if bad:
-                    return False, f"Non-existent IDs: {bad}.", "Use only exact IDs from the list."
+                    errors.append(f"Non-existent IDs: {bad}.")
+                    fixes.append("Use only exact IDs from the list.")
+                if errors:
+                    return False, " ".join(errors), " ".join(fixes)
                 return True, "", ""
 
             d1, err1, aborted = self._call_json_with_repair(p1, _v1, max_new_tokens=320, label="Stage 1", is_auto=is_auto)
@@ -2147,24 +2567,46 @@ class RVTTTEngine:
                 if "groups" not in d or not isinstance(d["groups"], list):
                     return False, "Missing 'groups' list.", "Return {\"groups\": []} or a list of groups with at least 2 IDs each."
                 seen = set()
+                short_groups, bad_ids, dup_ids = [], [], []
                 for gi, g in enumerate(d["groups"]):
                     if not isinstance(g, list) or len(g) < 2:
-                        return False, f"Group #{gi+1} has <2 IDs.", "Each group must contain at least 2 IDs."
+                        short_groups.append(gi + 1)
+                        if not isinstance(g, list):
+                            continue
                     for x in g:
                         sx = str(x)
                         if sx not in valid2:
-                            return False, f"Non-existent ID '{sx}'.", "Use only IDs from the list."
-                        if sx in seen:
-                            return False, f"Duplicate ID '{sx}'.", "Each ID may appear in at most one group."
-                        seen.add(sx)
+                            if sx not in bad_ids:
+                                bad_ids.append(sx)
+                        elif sx in seen:
+                            if sx not in dup_ids:
+                                dup_ids.append(sx)
+                        else:
+                            seen.add(sx)
+                errors, fixes = [], []
+                if short_groups:
+                    errors.append(f"Groups too short (<2 IDs): {short_groups}.")
+                    fixes.append("Each group must contain at least 2 IDs.")
+                if bad_ids:
+                    errors.append(f"Non-existent IDs: {bad_ids}.")
+                    fixes.append("Use only IDs from the list.")
+                if dup_ids:
+                    errors.append(f"Duplicate IDs: {dup_ids}.")
+                    fixes.append("Each ID may appear in at most one group.")
+                if errors:
+                    return False, " ".join(errors), " ".join(fixes)
                 return True, "", ""
 
             d2a, err2a, aborted = self._call_json_with_repair(p2a, _v2a, max_new_tokens=360, label="Stage 2A", is_auto=is_auto)
             if aborted:
                 print("[AUTO-SLEEP] Preempted before burning (new Harness request) — deferred for later.", flush=True)
                 return
-            groups = [[str(x) for x in g] for g in d2a["groups"]] if d2a else []
-            print(f"[{tag} STAGE 2A OK] Detected {len(groups)} group(s) to merge.", flush=True)
+            if d2a is None:
+                groups = []
+                print(f"[{tag} STAGE 2A WARNING] Failed to parse merge groups ({err2a}) — skipping merge.", flush=True)
+            else:
+                groups = [[str(x) for x in g] for g in d2a["groups"]]
+                print(f"[{tag} STAGE 2A OK] Detected {len(groups)} group(s) to merge.", flush=True)
             if groups:
                 m_ids, c_ids, aborted = self._sleep_merge_groups(work_ledger, groups, is_auto=is_auto)
                 if aborted:
@@ -2186,11 +2628,17 @@ class RVTTTEngine:
             )
 
             def _v3_sel(d):
+                errors, fixes = [], []
                 if "ids" not in d or not isinstance(d["ids"], list):
-                    return False, "Missing 'ids' list.", "Return {\"ids\": [...]}."
-                bad = [str(x) for x in d["ids"] if str(x) not in valid3]
-                if bad:
-                    return False, f"Non-existent IDs: {bad}.", "Use only IDs from the list."
+                    errors.append("Missing 'ids' list.")
+                    fixes.append("Return {\"ids\": [...]}.")
+                else:
+                    bad = [str(x) for x in d["ids"] if str(x) not in valid3]
+                    if bad:
+                        errors.append(f"Non-existent IDs: {bad}.")
+                        fixes.append("Use only IDs from the list.")
+                if errors:
+                    return False, " ".join(errors), " ".join(fixes)
                 return True, "", ""
 
             d3_sel, _, aborted = self._call_json_with_repair(p3_sel, _v3_sel, max_new_tokens=200, label="Stage 3A", is_auto=is_auto)
@@ -2246,17 +2694,28 @@ class RVTTTEngine:
             )
 
             def _v4(d):
+                errors, fixes = [], []
                 if "ok" not in d or not isinstance(d["ok"], bool):
-                    return False, "Missing boolean field 'ok' (true/false).", "Add \"ok\": true or false."
+                    errors.append("Missing boolean field 'ok' (true/false).")
+                    fixes.append("Add \"ok\": true or false.")
                 ev = [str(x) for x in (d.get("extra_evict") or [])]
                 mg = d.get("extra_merge") or []
                 bad = [x for x in ev if x not in valid4]
+                bad_groups = []
                 for g in mg:
                     if not isinstance(g, list) or len(g) < 2:
-                        return False, f"Invalid group in extra_merge: {g}.", "Each group must contain at least 2 IDs."
+                        bad_groups.append(g)
+                        if not isinstance(g, list):
+                            continue
                     bad.extend([str(x) for x in g if str(x) not in valid4])
+                if bad_groups:
+                    errors.append(f"Invalid groups in extra_merge (<2 IDs): {bad_groups}.")
+                    fixes.append("Each group must contain at least 2 IDs.")
                 if bad:
-                    return False, f"Non-existent IDs: {bad}.", "Use only IDs from the list."
+                    errors.append(f"Non-existent IDs: {bad}.")
+                    fixes.append("Use only IDs from the list.")
+                if errors:
+                    return False, " ".join(errors), " ".join(fixes)
                 return True, "", ""
 
             d4, _, aborted = self._call_json_with_repair(p4, _v4, max_new_tokens=260, label="Stage 4: Audit", is_auto=is_auto)
@@ -2288,27 +2747,33 @@ class RVTTTEngine:
 
             self.state.sleeping = True
             with self.gpu_lock:
+                if self.state.switching or self.state.model_variant != sleep_variant or self.variant_epoch != sleep_epoch:
+                    print(
+                        f"[{tag}] Skipped Sleep commit — active variant changed mid-cycle "
+                        f"({sleep_variant}@ep{sleep_epoch} -> {self.state.model_variant}@ep{self.variant_epoch}).",
+                        flush=True,
+                    )
+                    return
                 self.ledger = work_ledger
                 survivors = [e for e in self.ledger if e["status"] == "ACTIVE"]
                 res = self._burn_sleep_minibatch_unlocked(survivors)
                 self.state.new_entries_since_sleep = 0
-
-            dt_tot = round(time.time() - t0, 1)
-            print(
-                f"[{tag} COMPLETE] Entries: {len(active_start)}->{len(survivors)} (paraphrases +{para_ok}) | "
-                f"Time={dt_tot}s | ep={res.get('epochs', 0)} steps={res.get('steps', 0)} | "
-                f"CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)} | KL={res['kl']} | P99={res.get('p99_kl', 0)} | "
-                f"retry={res.get('retried', False)} | rollback={res['rolled_back']}",
-                flush=True,
-            )
-            self.append_journal(
-                f"{tag} (4-STAGE + MINI-BATCH W4)",
-                f"- **Entries:** `{len(active_start)} -> {len(survivors)}` | **Time:** `{dt_tot}s` | **New paraphrases (~33%):** `{para_ok}`\n"
-                f"- **Superseded (`SUPERSEDED`):** `{sorted(sup_s)}` | **Evicted (`EVICTED`):** `{sorted(ev_s)}` | **Archived (`ARCHIVED`):** `{sorted(arch_s)}`\n"
-                f"- **Merged (`MERGED`):** `{merged_ids}` → `{created_merges}`\n"
-                f"- **Burn:** epochs=`{res.get('epochs', 0)}`, steps=`{res.get('steps', 0)}`, `avg/max CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)}`\n"
-                f"- **Drift:** `KL={res['kl']}` | `P99={res.get('p99_kl', 0)}` | `retry={res.get('retried', False)}` | `rollback={res['rolled_back']}`",
-            )
+                dt_tot = round(time.time() - t0, 1)
+                print(
+                    f"[{tag} COMPLETE] Entries: {len(active_start)}->{len(survivors)} (paraphrases +{para_ok}) | "
+                    f"Time={dt_tot}s | ep={res.get('epochs', 0)} steps={res.get('steps', 0)} | "
+                    f"CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)} | KL={res['kl']} | P99={res.get('p99_kl', 0)} | "
+                    f"retry={res.get('retried', False)} | rollback={res['rolled_back']}",
+                    flush=True,
+                )
+                self.append_journal(
+                    f"{tag} (4-STAGE + MINI-BATCH W4)",
+                    f"- **Entries:** `{len(active_start)} -> {len(survivors)}` | **Time:** `{dt_tot}s` | **New paraphrases (~33%):** `{para_ok}`\n"
+                    f"- **Superseded (`SUPERSEDED`):** `{sorted(sup_s)}` | **Evicted (`EVICTED`):** `{sorted(ev_s)}` | **Archived (`ARCHIVED`):** `{sorted(arch_s)}`\n"
+                    f"- **Merged (`MERGED`):** `{merged_ids}` → `{created_merges}`\n"
+                    f"- **Burn:** epochs=`{res.get('epochs', 0)}`, steps=`{res.get('steps', 0)}`, `avg/max CE={res.get('avg_ce', 0)}/{res.get('max_ce', 0)}`\n"
+                    f"- **Drift:** `KL={res['kl']}` | `P99={res.get('p99_kl', 0)}` | `retry={res.get('retried', False)}` | `rollback={res['rolled_back']}`",
+                )
         finally:
             self.state.sleeping = False
 
@@ -2433,7 +2898,8 @@ async def chat_completions(request: Request):
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model_name,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": res["text"]}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": res["text"],
+            **({"reasoning_content": res["reasoning"]} if res.get("reasoning") else {})}, "finish_reason": "stop"}],
         "usage": {
             "prompt_tokens": res["prompt_tokens"],
             "completion_tokens": res["completion_tokens"],

@@ -608,7 +608,10 @@ def test_5b_switch_model_variant_succeeds_with_rv_model_id_set_for_startup_varia
     # Switching to head10 with [m] uses the head10 configuration from MODEL_VARIANTS.
     eng.switch_model_variant("head10")
     assert st.model_variant == "head10"
-    assert eng.model_id == gw.MODEL_VARIANTS["head10"]["hf_repo"]
+    assert eng.model_id in (
+        gw.MODEL_VARIANTS["head10"]["hf_repo"],
+        str(gw.MODEL_VARIANTS["head10"]["local_dir"]),
+    )
 
     # Switching back to itHead with [m] restores custom_ithead_id.
     eng.switch_model_variant("itHead")
@@ -626,4 +629,197 @@ def test_5b_switch_model_variant_succeeds_with_rv_model_id_set_for_startup_varia
     assert st.switching is False
     assert eng.variant_epoch == prev_epoch
     assert eng.model is prev_model_obj
+
+
+def test_6a_json_syntax_auto_repair_without_retry(isolated_gateway, capsys):
+    """Mechanical JSON syntax typos (missing comma, trailing comma, missing ']' before '}')
+    must be auto-repaired on attempt 1 without triggering an AI retry."""
+    _st, eng, _state_dir = isolated_gateway
+
+    # Case 1: missing comma between sublists + trailing comma
+    calls_1 = []
+    eng._gen_base_greedy_unlocked = lambda prompt, max_new_tokens=512: (
+        calls_1.append(prompt) or '{"groups": [["m001", "m002"]\n["m003", "m004"],]}'
+    )
+    data1, err1, aborted1 = eng._call_json_with_repair(
+        "BASE", lambda d: (True, "", ""), label="Stage 2A", is_auto=False
+    )
+    assert not aborted1 and err1 is None
+    assert data1 == {"groups": [["m001", "m002"], ["m003", "m004"]]}
+    assert len(calls_1) == 1, "Auto-repair must not trigger an AI retry"
+    out1 = capsys.readouterr().out
+    assert "[JSON AUTO-REPAIR - Stage 2A]" in out1
+
+    # Case 2: missing closing ']' before '}'
+    calls_2 = []
+    eng._gen_base_greedy_unlocked = lambda prompt, max_new_tokens=512: (
+        calls_2.append(prompt) or '{\n  "groups": [\n    ["m001", "m002"],\n    ["m003", "m004"]\n}'
+    )
+    data2, err2, aborted2 = eng._call_json_with_repair(
+        "BASE", lambda d: (True, "", ""), label="Stage 2A", is_auto=False
+    )
+    assert not aborted2 and err2 is None
+    assert data2 == {"groups": [["m001", "m002"], ["m003", "m004"]]}
+    assert len(calls_2) == 1, "Auto-repair for missing ']' must not trigger an AI retry"
+    out2 = capsys.readouterr().out
+    assert "[JSON AUTO-REPAIR - Stage 2A]" in out2
+
+
+def test_6b_sleep_stage2a_reports_all_errors_at_once_and_warns_on_failure(isolated_gateway, capsys):
+    """Validator _v2a collects all errors in one pass (2 duplicate IDs + 1 non-existent ID + short group),
+    and logs a WARNING instead of a misleading OK when all attempts fail."""
+    _st, eng, _state_dir = isolated_gateway
+
+    eng.ledger = [
+        {"id": f"m00{i}", "turn": f"T000{i}", "status": "ACTIVE", "q": f"Question {i}", "a": f"Answer {i}", "weight": 1.0, "repeats": 1, "kind": "FACT"}
+        for i in range(1, 6)
+    ]
+
+    prompts_seen: List[str] = []
+    stage2a_calls = [0]
+
+    def fake_gen(prompt: str, max_new_tokens: int = 240) -> str:
+        prompts_seen.append(prompt)
+        if "SLEEP STAGE 1" in prompt:
+            return '{"superseded": [], "evict": []}'
+        if "SLEEP STAGE 2A" in prompt:
+            stage2a_calls[0] += 1
+            if stage2a_calls[0] == 1:
+                # 2 duplicate IDs (m002, m003) + 1 non-existent (m999) + 1 short group (["m004"])
+                return '{"groups": [["m001", "m002"], ["m002", "m003"], ["m003", "m999"], ["m004"]]}'
+            return "not json"
+        if "SLEEP STAGE 3A" in prompt:
+            return '{"ids": []}'
+        if "SLEEP STAGE 4" in prompt:
+            return '{"ok": true, "extra_evict": [], "extra_merge": []}'
+        return "{}"
+
+    eng._gen_base_greedy_unlocked = fake_gen
+    eng._burn_sleep_minibatch_unlocked = lambda survivors: {
+        "burned": len(survivors), "epochs": 1, "steps": 1, "loss": "0.1->0.05",
+        "avg_ce": 0.1, "max_ce": 0.2, "kl": 0.01, "p99_kl": 0.02, "max_kl": 0.05,
+        "retried": False, "rolled_back": False, "sec": 0.01,
+    }
+
+    eng.run_sleep_cycle(is_auto=False)
+    out = capsys.readouterr().out
+
+    # Repair prompt for Stage 2A attempt 2 must list ALL errors at once
+    stage2a_retry_prompts = [p for p in prompts_seen if "SLEEP STAGE 2A" in p and "EXACT ERROR:" in p]
+    assert len(stage2a_retry_prompts) >= 1
+    first_retry = stage2a_retry_prompts[0]
+    assert "m002" in first_retry and "m003" in first_retry
+    assert "m999" in first_retry
+    assert "<2 IDs" in first_retry
+
+    # Failing Stage 2A must log WARNING, NOT a misleading OK
+    assert "[SLEEP STAGE 2A WARNING]" in out
+    assert "[SLEEP STAGE 2A OK]" not in out
+
+
+def test_7_distiller_strips_thinking_blocks_and_skips_empty():
+    """Distiller strips complete and truncated <|channel>thought blocks from asst_txt before prompting and
+    writing source_text, and returns [] without calling GPU if nothing remains."""
+    eng = object.__new__(gw.RVTTTEngine)
+
+    # (a) Complete thinking block + final answer
+    captured_prompts: List[str] = []
+
+    def fake_gen_ok(prompt: str, max_new_tokens: int = 260) -> str:
+        captured_prompts.append(prompt)
+        return json.dumps({
+            "importance": "IMPORTANT",
+            "kind": "FACT",
+            "pairs": [{"q": "What is the final answer?", "a": "Final answer without any thinking scratchpad."}],
+        }, ensure_ascii=False)
+
+    eng._gen_base_greedy_unlocked = fake_gen_ok
+    res = eng._distill_exchange_unlocked(
+        "Describe the experiment result.",
+        "<|channel>thought Long internal reasoning... <channel|> Final answer.",
+    )
+    assert len(captured_prompts) == 1
+    assert "<|channel>thought" not in captured_prompts[0]
+    assert "Long internal reasoning" not in captured_prompts[0]
+    assert "Final answer." in captured_prompts[0]
+    assert len(res) == 1
+    assert "<|channel>thought" not in res[0]["source_text"]
+    assert "Long internal reasoning" not in res[0]["source_text"]
+    assert res[0]["source_text"].endswith("ASSISTANT: Final answer.")
+
+    # (b) Truncated thinking with no final answer -> returns [] without calling _gen_base_greedy_unlocked
+    gpu_calls = []
+    eng._gen_base_greedy_unlocked = lambda prompt, max_new_tokens=260: (gpu_calls.append(prompt) or "{}")
+    res_trunc = eng._distill_exchange_unlocked(
+        "Describe the experiment result.",
+        "<|channel>thought scratchpad only...",
+    )
+    assert res_trunc == []
+    assert len(gpu_calls) == 0, "Must not call GPU when truncated thinking leaves no final answer"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("enabled,cut", [(True, False), (False, False), (True, True), (False, True)])
+def test_gemma_channels(isolated_gateway, monkeypatch, stream, enabled, cut):
+    st, eng, _ = isolated_gateway
+    st.enable_thinking = enabled
+    st.mode = "AUTO"
+    monkeypatch.setattr(gw, "REQUIRED_API_KEY", "test-token")
+    items = []
+    original_put = eng.learn_queue.put
+    monkeypatch.setattr(eng.learn_queue, "put", lambda item: original_put(None) if item is None else items.append(item))
+    pieces = ["<|chan", "nel>thought\nThought"]
+    if not cut:
+        pieces += ["<chan", "nel|>\nAnswer<|tu", "rn|>"]
+
+    def decode(self, ids, skip_special_tokens=True):
+        assert not skip_special_tokens
+        return "".join(pieces)
+
+    class SplitStreamer(FakeStreamer):
+        def __init__(self, *args, **kwargs):
+            assert kwargs["skip_special_tokens"] is False
+            super().__init__(*args, **kwargs)
+            self.sent = False
+
+        def put_text(self, text):
+            if not self.sent:
+                self.sent = True
+                for piece in pieces:
+                    super().put_text(piece)
+
+    monkeypatch.setattr(FakeTokenizer, "decode", decode)
+    monkeypatch.setattr(gw, "TextIteratorStreamer", SplitStreamer)
+    result = TestClient(gw.app).post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer test-token"},
+        json={
+            "model": gw.FIXED_API_MODEL_NAME,
+            "stream": stream,
+            "messages": [{"role": "user", "content": "Memory test"}],
+        },
+    )
+    assert result.status_code == 200
+    if stream:
+        frames = [line[6:] for line in result.text.splitlines() if line.startswith("data: ")]
+        assert frames.pop() == "[DONE]"
+        parts = [json.loads(f)["choices"][0]["delta"] for f in frames]
+    else:
+        parts = [result.json()["choices"][0]["message"]]
+    assert "".join(p.get("content", "") for p in parts) == ("" if cut else "Answer")
+    assert "".join(p.get("reasoning_content", "") for p in parts) == ("Thought" if enabled else "")
+    if not enabled:
+        assert all("reasoning_content" not in p for p in parts)
+    assert [item[1] for item in items] == ([] if cut else ["Answer"])
+
+
+def test_all_channel_boundaries():
+    raw = "<bos><|channel>thought\nThought<channel|>\nText<end_of_turn><eos><pad>"
+    for i in range(len(raw) + 1):
+        parser = gw._ThoughtStreamSplitter()
+        out = list(parser.feed(raw[:i])) + list(parser.feed(raw[i:], final=True))
+        assert "".join(v for k, v in out if k == "content") == "Text"
+        assert "".join(v for k, v in out if k == "reasoning_content") == "Thought"
+    assert gw._split_thought_and_content("thought example<|turn|>") == ("", "thought example")
+
 
